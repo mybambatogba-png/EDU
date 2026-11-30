@@ -1,0 +1,6 @@
+{
+  "name": "EDU",
+  "description": "Application mobile de gestion des accès des élèves par scan QR, suivi de la scolarité, des absences et des présences.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

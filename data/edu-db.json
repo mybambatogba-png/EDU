@@ -1,0 +1,293 @@
+{
+  "settings": {
+    "schoolName": "Groupe Scolaire & Institut Supérieur EDU",
+    "schoolSubtitle": "Établissement d’Enseignement Général, Technique & Supérieur",
+    "schoolAddress": "Avenue de l’Éducation, Quartier Académique",
+    "schoolPhone": "+225 27 22 40 00 00",
+    "schoolEmail": "scolarite@etablissement-edu.org",
+    "academicYear": "2026 - 2027",
+    "currency": "FCFA",
+    "usagePeriod": {
+      "startDate": "2026-01-01",
+      "endDate": "2027-12-31",
+      "mode": "active",
+      "expiredMessage": "La période d’utilisation configurée pour cet établissement est arrivée à terme. Veuillez contacter le développeur.",
+      "allowPartialTuitionBeepPositive": false
+    },
+    "sound": {
+      "volume": 85,
+      "vibrateEnabled": true,
+      "paidBeep": {
+        "preset": "crystal_double",
+        "frequencyHz": 1046,
+        "durationMs": 180
+      },
+      "unpaidBeep": {
+        "preset": "alert_double",
+        "frequencyHz": 310,
+        "durationMs": 360
+      },
+      "beeps": [
+        {
+          "id": "bip-pay-1",
+          "label": "Double Bip Cristallin",
+          "category": "paid",
+          "waveform": "sine",
+          "frequencyHz": 1046,
+          "secondFrequencyHz": 1318,
+          "durationMs": 130,
+          "pulseCount": 2,
+          "gapMs": 60
+        },
+        {
+          "id": "bip-pay-2",
+          "label": "Validation Aiguë Directe",
+          "category": "paid",
+          "waveform": "triangle",
+          "frequencyHz": 1240,
+          "secondFrequencyHz": 0,
+          "durationMs": 180,
+          "pulseCount": 1,
+          "gapMs": 50
+        },
+        {
+          "id": "bip-pay-3",
+          "label": "Carillon Scolaire Doux",
+          "category": "paid",
+          "waveform": "sine",
+          "frequencyHz": 880,
+          "secondFrequencyHz": 1175,
+          "durationMs": 160,
+          "pulseCount": 2,
+          "gapMs": 80
+        },
+        {
+          "id": "bip-pay-4",
+          "label": "Triple Note Positive",
+          "category": "paid",
+          "waveform": "sine",
+          "frequencyHz": 988,
+          "secondFrequencyHz": 1480,
+          "durationMs": 110,
+          "pulseCount": 3,
+          "gapMs": 55
+        },
+        {
+          "id": "bip-pay-5",
+          "label": "Bip Terminal Rapide",
+          "category": "paid",
+          "waveform": "triangle",
+          "frequencyHz": 1568,
+          "secondFrequencyHz": 0,
+          "durationMs": 120,
+          "pulseCount": 1,
+          "gapMs": 40
+        },
+        {
+          "id": "bip-unpaid-1",
+          "label": "Double Alerte Grave",
+          "category": "unpaid",
+          "waveform": "sawtooth",
+          "frequencyHz": 310,
+          "secondFrequencyHz": 240,
+          "durationMs": 210,
+          "pulseCount": 2,
+          "gapMs": 85
+        },
+        {
+          "id": "bip-unpaid-2",
+          "label": "Alarme 3 Temps",
+          "category": "unpaid",
+          "waveform": "square",
+          "frequencyHz": 420,
+          "secondFrequencyHz": 315,
+          "durationMs": 140,
+          "pulseCount": 3,
+          "gapMs": 75
+        },
+        {
+          "id": "bip-unpaid-3",
+          "label": "Bourdonnement Long",
+          "category": "unpaid",
+          "waveform": "sawtooth",
+          "frequencyHz": 210,
+          "secondFrequencyHz": 0,
+          "durationMs": 420,
+          "pulseCount": 1,
+          "gapMs": 60
+        },
+        {
+          "id": "bip-unpaid-4",
+          "label": "Bip Rappel Rapide",
+          "category": "unpaid",
+          "waveform": "square",
+          "frequencyHz": 520,
+          "secondFrequencyHz": 390,
+          "durationMs": 120,
+          "pulseCount": 4,
+          "gapMs": 65
+        },
+        {
+          "id": "bip-unpaid-5",
+          "label": "Signal Grave Modéré",
+          "category": "unpaid",
+          "waveform": "triangle",
+          "frequencyHz": 280,
+          "secondFrequencyHz": 220,
+          "durationMs": 240,
+          "pulseCount": 2,
+          "gapMs": 95
+        }
+      ],
+      "paidBeepId": "bip-pay-1",
+      "unpaidBeepId": "bip-unpaid-1"
+    },
+    "showDigitalClock": true
+  },
+  "students": [
+    {
+      "id": "stu-001",
+      "matricule": "EDU-2026-001",
+      "qrCode": "EDU:EDU-2026-001",
+      "nom": "KOUASSI",
+      "prenom": "Yannick",
+      "classe": "Terminale S1",
+      "dateNaissance": "2008-04-12",
+      "telephoneParent": "+225 07 48 12 90 11",
+      "photoUrl": "/src/assets/images/student_avatar_1_1795952715852.jpg",
+      "montantTotal": 350000,
+      "montantPaye": 350000,
+      "scolariteStatut": "paye",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    },
+    {
+      "id": "stu-002",
+      "matricule": "EDU-2026-002",
+      "qrCode": "EDU:EDU-2026-002",
+      "nom": "DIALLO",
+      "prenom": "Aminata",
+      "classe": "Licence 2 Informatique",
+      "dateNaissance": "2005-09-23",
+      "telephoneParent": "+225 05 64 33 18 40",
+      "photoUrl": "/src/assets/images/student_avatar_2_1795952716047.jpg",
+      "montantTotal": 450000,
+      "montantPaye": 450000,
+      "scolariteStatut": "paye",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    },
+    {
+      "id": "stu-003",
+      "matricule": "EDU-2026-003",
+      "qrCode": "EDU:EDU-2026-003",
+      "nom": "TRAORE",
+      "prenom": "Ibrahim",
+      "classe": "Terminale D2",
+      "dateNaissance": "2008-01-19",
+      "telephoneParent": "+225 01 42 77 55 09",
+      "photoUrl": "/src/assets/images/student_avatar_3_1795952716448.jpg",
+      "montantTotal": 350000,
+      "montantPaye": 150000,
+      "scolariteStatut": "partiel",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    },
+    {
+      "id": "stu-004",
+      "matricule": "EDU-2026-004",
+      "qrCode": "EDU:EDU-2026-004",
+      "nom": "NDIAYE",
+      "prenom": "Clarisse",
+      "classe": "Première A4",
+      "dateNaissance": "2009-06-08",
+      "telephoneParent": "+225 07 89 21 04 33",
+      "photoUrl": "/src/assets/images/student_avatar_4_1795952716424.jpg",
+      "montantTotal": 320000,
+      "montantPaye": 0,
+      "scolariteStatut": "impaye",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    },
+    {
+      "id": "stu-005",
+      "matricule": "EDU-2026-005",
+      "qrCode": "EDU:EDU-2026-005",
+      "nom": "MENSAH",
+      "prenom": "Koffi",
+      "classe": "Licence 1 Gestion",
+      "dateNaissance": "2006-11-30",
+      "telephoneParent": "+225 05 11 90 62 18",
+      "photoUrl": "",
+      "montantTotal": 420000,
+      "montantPaye": 420000,
+      "scolariteStatut": "paye",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    },
+    {
+      "id": "stu-006",
+      "matricule": "EDU-2026-006",
+      "qrCode": "EDU:EDU-2026-006",
+      "nom": "SOW",
+      "prenom": "Mariam",
+      "classe": "Seconde C",
+      "dateNaissance": "2010-03-14",
+      "telephoneParent": "+225 07 52 44 81 72",
+      "photoUrl": "",
+      "montantTotal": 300000,
+      "montantPaye": 50000,
+      "scolariteStatut": "impaye",
+      "actif": true,
+      "updatedAt": "2026-11-29T11:50:54.575Z"
+    }
+  ],
+  "attendanceLogs": [
+    {
+      "id": "log-df726434-5",
+      "studentId": "stu-001",
+      "matricule": "EDU-2026-001",
+      "nomComplet": "Yannick KOUASSI",
+      "classe": "Terminale S1",
+      "photoUrl": "/src/assets/images/student_avatar_1_1795952715852.jpg",
+      "date": "2026-11-29",
+      "timestamp": "2026-11-29T11:50:54.607Z",
+      "status": "present",
+      "tuitionStatusAtScan": "paye",
+      "beepType": "paid",
+      "source": "qr_front_camera"
+    },
+    {
+      "id": "log-seed-1",
+      "studentId": "stu-001",
+      "matricule": "EDU-2026-001",
+      "nomComplet": "Yannick KOUASSI",
+      "classe": "Terminale S1",
+      "photoUrl": "/src/assets/images/student_avatar_1_1795952715852.jpg",
+      "date": "2026-11-29",
+      "timestamp": "2026-11-29T11:08:54.575Z",
+      "status": "present",
+      "tuitionStatusAtScan": "paye",
+      "beepType": "paid",
+      "source": "qr_front_camera"
+    },
+    {
+      "id": "log-seed-2",
+      "studentId": "stu-002",
+      "matricule": "EDU-2026-002",
+      "nomComplet": "Aminata DIALLO",
+      "classe": "Licence 2 Informatique",
+      "photoUrl": "/src/assets/images/student_avatar_2_1795952716047.jpg",
+      "date": "2026-11-29",
+      "timestamp": "2026-11-29T11:32:54.575Z",
+      "status": "present",
+      "tuitionStatusAtScan": "paye",
+      "beepType": "paid",
+      "source": "qr_front_camera"
+    }
+  ],
+  "auth": {
+    "adminHash": null,
+    "devHash": null
+  }
+}
