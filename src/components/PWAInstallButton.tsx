@@ -1,6 +1,7 @@
-import React, {useState} from 'react';
-import {Download, Smartphone, WifiOff, X} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
+import {Download, RefreshCw, Smartphone, WifiOff, X} from 'lucide-react';
 import {useOnlineStatus, usePWAInstall} from '../hooks/usePWAInstall';
+import {subscribeOfflineSyncState, type OfflineSyncState} from '../utils/offlineStore';
 
 export const PWAInstallButton: React.FC<{variant?: 'compact' | 'full'}> = ({variant = 'compact'}) => {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
@@ -43,7 +44,7 @@ export const PWAInstallButton: React.FC<{variant?: 'compact' | 'full'}> = ({vari
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
             <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl border border-slate-200">
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-base font-bold text-slate-900">Installer EDU sur mobile</h3>
+                <h3 className="text-base font-bold text-slate-900">Installer EDUKA sur mobile</h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
@@ -76,12 +77,40 @@ export const PWAInstallButton: React.FC<{variant?: 'compact' | 'full'}> = ({vari
 
 export const OfflineIndicator: React.FC = () => {
   const isOnline = useOnlineStatus();
-  if (isOnline) return null;
+  const [syncState, setSyncState] = useState<OfflineSyncState>({pendingCount: 0, syncing: false});
+
+  useEffect(() => {
+    return subscribeOfflineSyncState(setSyncState);
+  }, []);
+
+  if (isOnline && !syncState.syncing && syncState.pendingCount === 0) {
+    return null;
+  }
 
   return (
-    <div className="fixed bottom-20 lg:bottom-5 left-4 z-50 flex items-center gap-2 rounded-xl bg-orange-600 px-3.5 py-2 text-xs font-semibold text-white shadow-lg">
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>Mode hors ligne — Cache local actif</span>
+    <div
+      className={`fixed bottom-20 lg:bottom-5 left-4 z-50 flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold text-white shadow-lg ${
+        isOnline ? 'bg-[#0E6B3D]' : 'bg-orange-600'
+      }`}
+    >
+      {isOnline ? (
+        <>
+          <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncState.syncing ? 'animate-spin' : ''}`} />
+          <span>
+            Synchronisation ({syncState.pendingCount} élément{syncState.pendingCount > 1 ? 's' : ''})...
+          </span>
+        </>
+      ) : (
+        <>
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            Mode hors ligne — Cache local actif
+            {syncState.pendingCount > 0
+              ? ` · ${syncState.pendingCount} en attente`
+              : ''}
+          </span>
+        </>
+      )}
     </div>
   );
 };

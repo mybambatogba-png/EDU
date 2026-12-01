@@ -24,6 +24,7 @@ import {
   unlockAudioContext,
   WAVEFORM_LABELS,
 } from '../utils/audioEngine';
+import {offlineSaveDevSettings} from '../utils/offlineStore';
 
 const MAX_BEEPS = 10;
 
@@ -64,6 +65,19 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
     setSaving(true);
     setFeedback(null);
     setBeepError('');
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await offlineSaveDevSettings(nextSettings);
+      setForm(nextSettings);
+      onSettingsUpdated(nextSettings);
+      setFeedback({
+        type: 'ok',
+        text: `${successText} (Enregistré hors-ligne — synchronisation automatique dès le retour du réseau.)`,
+      });
+      setSaving(false);
+      return true;
+    }
+
     try {
       const res = await fetch('/api/dev/settings', {
         method: 'PUT',
@@ -85,10 +99,14 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
       setFeedback({type: 'ok', text: successText});
       return true;
     } catch {
-      const msg = 'Erreur réseau lors de la sauvegarde.';
-      setFeedback({type: 'err', text: msg});
-      setBeepError(msg);
-      return false;
+      await offlineSaveDevSettings(nextSettings);
+      setForm(nextSettings);
+      onSettingsUpdated(nextSettings);
+      setFeedback({
+        type: 'ok',
+        text: `${successText} (Sauvegardé en mode hors-ligne — synchronisation en attente.)`,
+      });
+      return true;
     } finally {
       setSaving(false);
     }
@@ -276,7 +294,7 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
     <div className="space-y-6 pb-12">
       <div className="rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-semibold text-orange-600">Espace Développeur EDU</p>
+          <p className="text-xs font-semibold text-orange-600">Espace Développeur EDUKA</p>
           <h1 className="text-xl sm:text-2xl font-display font-extrabold text-slate-900 mt-0.5">
             Paramétrage Établissement, Période & Signaux Sonores
           </h1>

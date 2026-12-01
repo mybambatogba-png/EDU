@@ -52,6 +52,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }
     }
 
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setError(
+        'Mode hors-ligne détecté : une connexion au serveur est requise pour déverrouiller cet espace. La Présentation et le Scanner QR fonctionnent déjà 100 % hors-ligne.',
+      );
+      return;
+    }
+
     setLoading(true);
     try {
       const endpoint = isConfigured ? '/api/auth/login' : '/api/auth/claim';
@@ -67,7 +74,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }
       onAuthenticated(role, data.token, data.status);
     } catch {
-      setError('Impossible de joindre le serveur EDU.');
+      setError('Serveur hors ligne ou inaccessible. Le Scanner QR continue de fonctionner hors-ligne.');
     } finally {
       setLoading(false);
     }

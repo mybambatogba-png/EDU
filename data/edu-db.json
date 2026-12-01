@@ -244,6 +244,20 @@
   ],
   "attendanceLogs": [
     {
+      "id": "log-f9f9e620-2",
+      "studentId": "stu-001",
+      "matricule": "EDU-2026-001",
+      "nomComplet": "Yannick KOUASSI",
+      "classe": "Terminale S1",
+      "photoUrl": "/src/assets/images/student_avatar_1_1795952715852.jpg",
+      "date": "2026-12-01",
+      "timestamp": "2026-12-01T12:47:03.258Z",
+      "status": "present",
+      "tuitionStatusAtScan": "paye",
+      "beepType": "paid",
+      "source": "qr_front_camera"
+    },
+    {
       "id": "log-df726434-5",
       "studentId": "stu-001",
       "matricule": "EDU-2026-001",

@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import QRCode from 'qrcode';
 import type {AppSettings, Student} from '../types';
+import {generateHighContrastQr} from './qrEngine';
 
 function formatMoney(amount: number, currency: string): string {
   return `${amount.toLocaleString('fr-FR')} ${currency}`;
@@ -30,7 +30,7 @@ export function exportStudentsPdf(students: Student[], settings: AppSettings): v
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
-  doc.text(`EDU · ${settings.schoolName}`, 14, 12);
+  doc.text(`EDUKA · ${settings.schoolName}`, 14, 12);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
@@ -120,7 +120,7 @@ export function exportStudentsPdf(students: Student[], settings: AppSettings): v
       doc.setFontSize(8);
       doc.setTextColor(100, 116, 139);
       doc.text(
-        `${settings.schoolName} — Document généré par EDU (${settings.schoolAddress || 'Administration'})`,
+        `${settings.schoolName} — Document généré par EDUKA (${settings.schoolAddress || 'Administration'})`,
         14,
         202,
       );
@@ -129,7 +129,7 @@ export function exportStudentsPdf(students: Student[], settings: AppSettings): v
   });
 
   const safeSlug = settings.schoolName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);
-  doc.save(`edu-eleves-${safeSlug}-${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`eduka-eleves-${safeSlug}-${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export async function exportAccessCardsPdf(students: Student[], settings: AppSettings): Promise<void> {
@@ -152,11 +152,7 @@ export async function exportAccessCardsPdf(students: Student[], settings: AppSet
     const y = marginY + row * (cardH + gapY);
 
     const s = students[i];
-    const qrDataUrl = await QRCode.toDataURL(s.qrCode || `EDU:${s.matricule}`, {
-      width: 220,
-      margin: 1,
-      color: {dark: '#0E6B3D', light: '#FFFFFF'},
-    });
+    const qrDataUrl = await generateHighContrastQr(s.qrCode || `EDU:${s.matricule}`, 260);
 
     // Card frame
     doc.setDrawColor(203, 213, 225);
@@ -172,7 +168,7 @@ export async function exportAccessCardsPdf(students: Student[], settings: AppSet
     doc.setTextColor(255, 255, 255);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(8.5);
-    doc.text('CARTE D’ACCÈS EDU', x + 4, y + 5.2);
+    doc.text('CARTE D’ACCÈS EDUKA', x + 4, y + 5.2);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(6.8);
     doc.text(settings.schoolName.slice(0, 38), x + 4, y + 9.2);
@@ -203,5 +199,5 @@ export async function exportAccessCardsPdf(students: Student[], settings: AppSet
     doc.text(`Scolarité : ${tuitionLabel(s.scolariteStatut)}`, x + 4, y + 46);
   }
 
-  doc.save(`edu-cartes-qr-${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`eduka-cartes-qr-${new Date().toISOString().slice(0, 10)}.pdf`);
 }

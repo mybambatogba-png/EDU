@@ -103,6 +103,6 @@ export function downloadExcelTemplate(students: Student[]): void {
 
   const worksheet = XLSX.utils.json_to_sheet(data);
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Eleves_EDU');
-  XLSX.writeFile(workbook, `edu-modele-eleves-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Eleves_EDUKA');
+  XLSX.writeFile(workbook, `eduka-modele-eleves-${new Date().toISOString().slice(0, 10)}.xlsx`);
 }

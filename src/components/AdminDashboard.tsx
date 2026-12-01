@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import QRCode from 'qrcode';
+import {generateHighContrastQr} from '../utils/qrEngine';
 import {
   CalendarCheck,
   CheckCircle2,
@@ -20,6 +20,15 @@ import {
 } from 'lucide-react';
 import type {AppSettings, AttendanceLog, AttendanceStatus, Student, TuitionStatus} from '../types';
 import {downloadExcelTemplate, parseExcelStudentsFile, type ParsedExcelRow} from '../utils/excelImport';
+import {
+  loadOfflineStudents,
+  offlineBuildAttendanceForDate,
+  offlineDeleteStudent,
+  offlineImportExcelStudents,
+  offlineMarkAttendance,
+  offlineSaveStudent,
+  saveOfflineStudents,
+} from '../utils/offlineStore';
 import {exportAccessCardsPdf, exportStudentsPdf} from '../utils/pdfExport';
 import {StudentAvatar} from './StudentAvatar';
 
@@ -125,15 +134,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchStudents = useCallback(async () => {
     setLoading(true);
     try {
+      if (!navigator.onLine) {
+        const cached = await loadOfflineStudents();
+        setStudents(cached);
+        return;
+      }
       const res = await fetch('/api/admin/students', {headers: {Authorization: `Bearer ${token}`}});
       const data = await res.json();
       if (res.ok) {
-        setStudents(data.students || []);
+        const list = data.students || [];
+        setStudents(list);
+        void saveOfflineStudents(list);
       } else {
         setBanner({type: 'err', text: data.error || 'Erreur chargement base élèves.'});
       }
     } catch {
-      setBanner({type: 'err', text: 'Erreur réseau lors du chargement.'});
+      const cached = await loadOfflineStudents();
+      if (cached.length > 0) {
+        setStudents(cached);
+      } else {
+        setBanner({type: 'err', text: 'Mode hors-ligne actif — aucune fiche élève en cache local.'});
+      }
     } finally {
       setLoading(false);
     }
@@ -143,6 +164,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     async (dateStr: string) => {
       setLoadingAttendance(true);
       try {
+        if (!navigator.onLine) {
+          const offlineData = await offlineBuildAttendanceForDate(dateStr);
+          setAttendanceSnapshot(offlineData.snapshot);
+          setAttendanceLogs(offlineData.logs);
+          return;
+        }
         const res = await fetch(`/api/admin/attendance?date=${encodeURIComponent(dateStr)}`, {
           headers: {Authorization: `Bearer ${token}`},
         });
@@ -151,6 +178,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setAttendanceSnapshot(data.snapshot || []);
           setAttendanceLogs(data.logs || []);
         }
+      } catch {
+        const offlineData = await offlineBuildAttendanceForDate(dateStr);
+        setAttendanceSnapshot(offlineData.snapshot);
+        setAttendanceLogs(offlineData.logs);
       } finally {
         setLoadingAttendance(false);
       }
@@ -173,11 +204,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setQrModalDataUrl('');
       return;
     }
-    QRCode.toDataURL(qrModalStudent.qrCode, {
-      width: 340,
-      margin: 2,
-      color: {dark: '#0E6B3D', light: '#FFFFFF'},
-    })
+    generateHighContrastQr(qrModalStudent.qrCode, 340)
       .then(setQrModalDataUrl)
       .catch(() => setQrModalDataUrl(''));
   }, [qrModalStudent]);
@@ -246,7 +273,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     setSavingStudent(true);
     setBanner(null);
+    const payload = {
+      ...formState,
+      montantTotal: Number(formState.montantTotal) || 0,
+      montantPaye: Number(formState.montantPaye) || 0,
+    };
+
+    const saveOfflineFallback = async () => {
+      const result = await offlineSaveStudent(payload, editingStudent?.id);
+      if (!result.ok || !result.student) {
+        setBanner({type: 'err', text: result.error || 'Échec de l’enregistrement hors-ligne.'});
+        return;
+      }
+      setFormOpen(false);
+      setStudents(await loadOfflineStudents());
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${result.student.prenom} ${result.student.nom} enregistré(e) hors-ligne (synchronisation auto dès retour réseau).`,
+      });
+    };
+
     try {
+      if (!navigator.onLine) {
+        await saveOfflineFallback();
+        return;
+      }
       const url = editingStudent
         ? `/api/admin/students/${encodeURIComponent(editingStudent.id)}`
         : '/api/admin/students';
@@ -254,11 +306,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await fetch(url, {
         method,
         headers: authHeaders,
-        body: JSON.stringify({
-          ...formState,
-          montantTotal: Number(formState.montantTotal) || 0,
-          montantPaye: Number(formState.montantPaye) || 0,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -275,7 +323,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           : `Élève ${data.student.prenom} ${data.student.nom} ajouté à la base.`,
       });
     } catch {
-      setBanner({type: 'err', text: 'Erreur réseau lors de la sauvegarde.'});
+      await saveOfflineFallback();
     } finally {
       setSavingStudent(false);
     }
@@ -283,7 +331,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleDeleteStudent = async (s: Student) => {
     setBanner(null);
+    const deleteOfflineFallback = async () => {
+      await offlineDeleteStudent(s.id);
+      setStudents(await loadOfflineStudents());
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `Élève ${s.prenom} ${s.nom} supprimé hors-ligne (en attente de synchronisation).`,
+      });
+    };
+
     try {
+      if (!navigator.onLine) {
+        await deleteOfflineFallback();
+        return;
+      }
       const res = await fetch(`/api/admin/students/${encodeURIComponent(s.id)}`, {
         method: 'DELETE',
         headers: {Authorization: `Bearer ${token}`},
@@ -297,7 +359,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       onDataChanged();
       setBanner({type: 'ok', text: `Élève ${s.prenom} ${s.nom} supprimé.`});
     } catch {
-      setBanner({type: 'err', text: 'Erreur réseau lors de la suppression.'});
+      await deleteOfflineFallback();
     }
   };
 
@@ -328,7 +390,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const confirmExcelImport = async () => {
     if (!excelRows) return;
     setImportingExcel(true);
+    const importOfflineFallback = async () => {
+      const result = await offlineImportExcelStudents(excelRows as unknown as Array<Record<string, unknown>>);
+      setExcelRows(null);
+      setStudents(await loadOfflineStudents());
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `Base mise à jour hors-ligne : ${result.added} ajouté(s), ${result.updated} mis à jour (synchro auto dès retour réseau).`,
+      });
+    };
+
     try {
+      if (!navigator.onLine) {
+        await importOfflineFallback();
+        return;
+      }
       const res = await fetch('/api/admin/students/import', {
         method: 'POST',
         headers: authHeaders,
@@ -347,7 +424,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         text: `Base actualisée depuis Excel : ${data.added} ajouté(s), ${data.updated} mis à jour.`,
       });
     } catch {
-      setBanner({type: 'err', text: 'Erreur réseau lors de l’importation Excel.'});
+      await importOfflineFallback();
     } finally {
       setImportingExcel(false);
     }
@@ -355,6 +432,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleMarkAttendance = async (studentId: string, status: AttendanceStatus) => {
     try {
+      if (!navigator.onLine) {
+        await offlineMarkAttendance(studentId, status, attendanceDate);
+        await fetchAttendance(attendanceDate);
+        onDataChanged();
+        return;
+      }
       const res = await fetch('/api/admin/attendance/mark', {
         method: 'POST',
         headers: authHeaders,
@@ -365,7 +448,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onDataChanged();
       }
     } catch {
-      // ignore
+      await offlineMarkAttendance(studentId, status, attendanceDate);
+      await fetchAttendance(attendanceDate);
+      onDataChanged();
     }
   };
 
@@ -1027,7 +1112,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="px-5 py-4 bg-[#0E6B3D] text-white flex items-center justify-between">
               <div>
                 <p className="text-xs text-emerald-100">{settings.schoolName}</p>
-                <h2 className="text-sm font-bold">Carte d’Accès Élève EDU</h2>
+                <h2 className="text-sm font-bold">Carte d’Accès Élève EDUKA</h2>
               </div>
               <button
                 type="button"

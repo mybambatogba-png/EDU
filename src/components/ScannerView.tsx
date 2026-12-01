@@ -1,58 +1,76 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
-import jsQR from 'jsqr';
-import QRCode from 'qrcode';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   Camera,
   CameraOff,
   CheckCircle2,
   Clock,
+  Flashlight,
   ImageUp,
   QrCode,
   RefreshCw,
   Search,
+  Sun,
   Volume2,
   XCircle,
 } from 'lucide-react';
-import type {PublicBootstrapData, PublicStudentCard, ScanResponse} from '../types';
+import type {AttendanceLog, PublicBootstrapData, PublicStudentCard, ScanResponse} from '../types';
 import {playBeepSignal, unlockAudioContext} from '../utils/audioEngine';
+import {performOfflineScan} from '../utils/offlineStore';
+import {
+  decodeQrFromImage,
+  decodeQrFromVideoFrame,
+  generateHighContrastQr,
+  getNativeQrDetector,
+} from '../utils/qrEngine';
 import {StudentAvatar} from './StudentAvatar';
 
 interface ScannerViewProps {
   data: PublicBootstrapData;
-  onScanRecorded: () => void;
+  onScanRecorded: (log?: AttendanceLog) => void;
 }
 
 export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) => {
   const {settings, period, recentLogs, demoCards} = data;
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const decodingFrameRef = useRef(false);
+  const lastDetectTickRef = useRef(0);
+  const passIndexRef = useRef(0);
   const lastScanRef = useRef<{code: string; time: number}>({code: '', time: 0});
   const scanningBusyRef = useRef(false);
 
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [fillLight, setFillLight] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
   const [scanLoading, setScanLoading] = useState(false);
   const [qrThumbnails, setQrThumbnails] = useState<Record<string, string>>({});
 
-  // Pre-generate real QR thumbnails for demo/test student access cards
+  // Warm up native hardware BarcodeDetector on mount
+  useEffect(() => {
+    void getNativeQrDetector();
+  }, []);
+
+  const demoCardsKey = useMemo(
+    () => demoCards.map((c) => `${c.id}:${c.qrCode}`).join('|'),
+    [demoCards],
+  );
+
+  // Pre-generate high-contrast QR thumbnails only when card list changes (never on scan logs)
   useEffect(() => {
     let cancelled = false;
     async function buildQrs() {
       const next: Record<string, string> = {};
       for (const card of demoCards) {
         try {
-          next[card.id] = await QRCode.toDataURL(card.qrCode, {
-            width: 140,
-            margin: 1,
-            color: {dark: '#0E6B3D', light: '#FFFFFF'},
-          });
+          next[card.id] = await generateHighContrastQr(card.qrCode, 160);
         } catch {
           // ignore
         }
@@ -65,13 +83,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
     return () => {
       cancelled = true;
     };
-  }, [demoCards]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demoCardsKey]);
 
   const stopCamera = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    decodingFrameRef.current = false;
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -81,6 +101,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setTorchSupported(false);
+    setTorchOn(false);
     setCameraActive(false);
   }, []);
 
@@ -94,30 +116,41 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
       unlockAudioContext();
 
       try {
-        const res = await fetch('/api/scan', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({qrPayload: cleaned, source}),
-        });
-        const payload = (await res.json()) as ScanResponse;
+        let payload: ScanResponse | null = null;
+
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          payload = await performOfflineScan(cleaned, source);
+        } else {
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 2500);
+            const res = await fetch('/api/scan', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({qrPayload: cleaned, source}),
+              signal: controller.signal,
+            });
+            clearTimeout(timer);
+            payload = (await res.json()) as ScanResponse;
+          } catch {
+            // Network down or timeout -> seamless offline local scan + sync queue
+            payload = await performOfflineScan(cleaned, source);
+          }
+        }
+
         setScanResult(payload);
 
         if (payload.found && payload.beepType) {
           playBeepSignal(payload.beepType, payload.sound || settings.sound);
-          onScanRecorded();
+          onScanRecorded(payload.log);
         } else {
           playBeepSignal('unknown', payload.sound || settings.sound);
         }
-      } catch {
-        setScanResult({
-          found: false,
-          message: 'Erreur réseau lors de l’enregistrement du scan.',
-        });
       } finally {
         setScanLoading(false);
         setTimeout(() => {
           scanningBusyRef.current = false;
-        }, 700);
+        }, 160);
       }
     },
     [onScanRecorded, settings.sound],
@@ -125,32 +158,28 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
 
   const scanFrameLoop = useCallback(() => {
     const video = videoRef.current;
-    const canvas = canvasRef.current;
-    if (!video || !canvas || !streamRef.current) return;
+    if (!video || !streamRef.current) return;
 
-    if (video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
-      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-      }
-      const ctx = canvas.getContext('2d', {willReadFrequently: true});
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
-          inversionAttempts: 'attemptBoth',
-        });
+    const now = performance.now();
+    if (!decodingFrameRef.current && !scanningBusyRef.current && now - lastDetectTickRef.current >= 42) {
+      lastDetectTickRef.current = now;
+      decodingFrameRef.current = true;
+      const pass = passIndexRef.current++;
 
-        if (decoded && decoded.data) {
-          const now = Date.now();
-          const isDuplicateRecent =
-            decoded.data === lastScanRef.current.code && now - lastScanRef.current.time < 3500;
-          if (!isDuplicateRecent && !scanningBusyRef.current) {
-            lastScanRef.current = {code: decoded.data, time: now};
-            void submitScanPayload(decoded.data, 'qr_front_camera');
+      void decodeQrFromVideoFrame(video, pass)
+        .then((decodedValue) => {
+          if (!decodedValue) return;
+          const stamp = Date.now();
+          const isSameRecent =
+            decodedValue === lastScanRef.current.code && stamp - lastScanRef.current.time < 2200;
+          if (!isSameRecent && !scanningBusyRef.current) {
+            lastScanRef.current = {code: decodedValue, time: stamp};
+            void submitScanPayload(decodedValue, 'qr_front_camera');
           }
-        }
-      }
+        })
+        .finally(() => {
+          decodingFrameRef.current = false;
+        });
     }
 
     rafRef.current = requestAnimationFrame(scanFrameLoop);
@@ -175,10 +204,42 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
             facingMode: {ideal: mode},
             width: {ideal: 1280},
             height: {ideal: 720},
+            frameRate: {ideal: 30, max: 60},
           },
           audio: false,
         });
         streamRef.current = stream;
+
+        // Enable continuous autofocus, auto-exposure, and detect torch capability
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+          try {
+            const caps =
+              typeof videoTrack.getCapabilities === 'function'
+                ? (videoTrack.getCapabilities() as MediaTrackCapabilities & {
+                    focusMode?: string[];
+                    exposureMode?: string[];
+                    torch?: boolean;
+                  })
+                : null;
+            if (caps?.torch) {
+              setTorchSupported(true);
+            }
+            const advanced: Record<string, unknown>[] = [];
+            if (caps?.focusMode?.includes('continuous')) {
+              advanced.push({focusMode: 'continuous'});
+            }
+            if (caps?.exposureMode?.includes('continuous')) {
+              advanced.push({exposureMode: 'continuous'});
+            }
+            if (advanced.length > 0 && typeof videoTrack.applyConstraints === 'function') {
+              await videoTrack.applyConstraints({advanced} as MediaTrackConstraints);
+            }
+          } catch {
+            // Optional camera hardware constraint; continue normally
+          }
+        }
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
@@ -218,6 +279,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
     void startCamera(next);
   };
 
+  const handleToggleLight = async () => {
+    const videoTrack = streamRef.current?.getVideoTracks()[0];
+    if (torchSupported && videoTrack && typeof videoTrack.applyConstraints === 'function') {
+      const next = !torchOn;
+      try {
+        await videoTrack.applyConstraints({
+          advanced: [{torch: next}],
+        } as unknown as MediaTrackConstraints);
+        setTorchOn(next);
+        return;
+      } catch {
+        // fallback to screen fill-light
+      }
+    }
+    setFillLight((prev) => !prev);
+  };
+
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -226,20 +304,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
     unlockAudioContext();
     const img = new Image();
     const objectUrl = URL.createObjectURL(file);
-    img.onload = () => {
+    img.onload = async () => {
       try {
-        const offscreen = document.createElement('canvas');
-        offscreen.width = img.width;
-        offscreen.height = img.height;
-        const ctx = offscreen.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
-        const imgData = ctx.getImageData(0, 0, offscreen.width, offscreen.height);
-        const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
-          inversionAttempts: 'attemptBoth',
-        });
-        if (decoded?.data) {
-          void submitScanPayload(decoded.data, 'qr_image');
+        const decodedValue = await decodeQrFromImage(img);
+        if (decodedValue) {
+          void submitScanPayload(decodedValue, 'qr_image');
         } else {
           playBeepSignal('unknown', settings.sound);
           setScanResult({
@@ -294,6 +363,21 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
               </p>
             </div>
             <div className="flex items-center gap-2">
+              {cameraActive && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleLight()}
+                  title={torchSupported ? 'Activer le flash' : 'Éclairage d’appoint par écran'}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    torchOn || fillLight
+                      ? 'border-orange-500 bg-orange-50 text-orange-800'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {torchSupported ? <Flashlight className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+                  <span>{torchSupported ? 'Flash' : 'Éclairage'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleFlipCamera}
@@ -317,7 +401,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
             </div>
           </div>
 
-          <div className="relative aspect-[4/3] bg-slate-950 flex items-center justify-center overflow-hidden">
+          <div
+            className={`relative aspect-[4/3] bg-slate-950 flex items-center justify-center overflow-hidden transition-all ${
+              fillLight && cameraActive ? 'ring-[14px] ring-inset ring-white bg-white' : ''
+            }`}
+          >
             <video
               ref={videoRef}
               playsInline
@@ -326,7 +414,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
                 facingMode === 'user' ? 'scale-x-[-1]' : ''
               } ${cameraActive ? 'opacity-100' : 'opacity-20'}`}
             />
-            <canvas ref={canvasRef} className="hidden" />
 
             {/* Viewfinder Target Corners */}
             {cameraActive && (

@@ -150,3 +150,12 @@ export interface AuthStatusResponse {
   adminFromEnv: boolean;
   devFromEnv: boolean;
 }
+
+export interface OfflinePackResponse {
+  settings: AppSettings;
+  period: PeriodEvaluation;
+  students: Student[];
+  recentLogs: AttendanceLog[];
+  todayDate: string;
+}
+

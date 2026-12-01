@@ -296,7 +296,7 @@ function createInitialDatabase(): DatabaseSchema {
 
   return {
     settings: {
-      schoolName: 'Groupe Scolaire & Institut Supérieur EDU',
+      schoolName: 'Groupe Scolaire & Institut Supérieur EDUKA',
       schoolSubtitle: 'Établissement d’Enseignement Général, Technique & Supérieur',
       schoolAddress: 'Avenue de l’Éducation, Quartier Académique',
       schoolPhone: '+225 27 22 40 00 00',
@@ -442,15 +442,25 @@ export function evaluateUsagePeriod(settings: AppSettings): PeriodEvaluation {
 }
 
 export function findStudentByQrOrMatricule(students: Student[], rawPayload: string): Student | undefined {
-  const cleaned = rawPayload.trim();
+  const cleaned = rawPayload.replace(/[\r\n\t]+/g, '').trim();
   if (!cleaned) return undefined;
   const normalizedUpper = cleaned.toUpperCase();
-  const strippedPrefix = normalizedUpper.startsWith('EDU:') ? normalizedUpper.slice(4).trim() : normalizedUpper;
+  const strippedPrefix = normalizedUpper.startsWith('EDUKA:')
+    ? normalizedUpper.slice(6).trim()
+    : normalizedUpper.startsWith('EDU:')
+      ? normalizedUpper.slice(4).trim()
+      : normalizedUpper;
 
   return students.find((s) => {
     const mat = s.matricule.trim().toUpperCase();
     const qr = s.qrCode.trim().toUpperCase();
-    return qr === normalizedUpper || mat === normalizedUpper || mat === strippedPrefix || qr === `EDU:${strippedPrefix}`;
+    return (
+      qr === normalizedUpper ||
+      mat === normalizedUpper ||
+      mat === strippedPrefix ||
+      qr === `EDU:${strippedPrefix}` ||
+      qr === `EDUKA:${strippedPrefix}`
+    );
   });
 }
 

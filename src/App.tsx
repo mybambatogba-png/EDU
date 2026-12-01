@@ -6,7 +6,21 @@ import {DeveloperPanel} from './components/DeveloperPanel';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PresentationView} from './components/PresentationView';
 import {ScannerView} from './components/ScannerView';
-import type {AppSettings, AuthRole, AuthStatusResponse, PublicBootstrapData} from './types';
+import type {
+  AppSettings,
+  AttendanceLog,
+  AuthRole,
+  AuthStatusResponse,
+  OfflinePackResponse,
+  PublicBootstrapData,
+} from './types';
+import {
+  appendLogToOfflineCache,
+  flushOfflineQueues,
+  loadOfflineBootstrap,
+  saveOfflineBootstrap,
+  saveOfflinePack,
+} from './utils/offlineStore';
 
 type ActiveView = 'presentation' | 'scanner' | 'admin' | 'dev';
 
@@ -28,22 +42,58 @@ export default function App() {
   const [authModalRole, setAuthModalRole] = useState<AuthRole | null>(null);
 
   const loadBootstrap = useCallback(async () => {
+    // Immediate offline fallback if navigator is offline
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const cached = await loadOfflineBootstrap();
+      if (cached) {
+        setBootstrap(cached);
+        setLoadError('');
+        setLoading(false);
+        return;
+      }
+    }
+
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4500);
       const [bootRes, authRes] = await Promise.all([
-        fetch('/api/public/bootstrap'),
-        fetch('/api/auth/status'),
+        fetch('/api/public/bootstrap', {signal: controller.signal}),
+        fetch('/api/auth/status', {signal: controller.signal}),
       ]);
+      clearTimeout(timeoutId);
+
       if (!bootRes.ok) {
         throw new Error('Impossible de charger les données de l’établissement.');
       }
       const bootData = (await bootRes.json()) as PublicBootstrapData;
       setBootstrap(bootData);
+      void saveOfflineBootstrap(bootData);
+
       if (authRes.ok) {
         setAuthStatus((await authRes.json()) as AuthStatusResponse);
       }
       setLoadError('');
+
+      // Download full student roster in background for complete offline scanning
+      fetch('/api/public/offline-pack')
+        .then((r) => (r.ok ? (r.json() as Promise<OfflinePackResponse>) : null))
+        .then((pack) => {
+          if (pack) {
+            return saveOfflinePack(pack);
+          }
+          return undefined;
+        })
+        .catch(() => {});
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Erreur de connexion au serveur EDU.');
+      const cached = await loadOfflineBootstrap();
+      if (cached) {
+        setBootstrap(cached);
+        setLoadError('');
+      } else {
+        setLoadError(
+          err instanceof Error ? err.message : 'Erreur de connexion au serveur EDUKA.',
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -52,6 +102,26 @@ export default function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  // Automatically flush offline queues and refresh cache when internet/server reconnects
+  useEffect(() => {
+    const syncNow = () => {
+      void flushOfflineQueues({adminToken, devToken}).then((synced) => {
+        if (synced) {
+          void loadBootstrap();
+        }
+      });
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      syncNow();
+    }
+
+    window.addEventListener('online', syncNow);
+    return () => {
+      window.removeEventListener('online', syncNow);
+    };
+  }, [adminToken, devToken, loadBootstrap]);
 
   const navigateToRole = (role: AuthRole) => {
     if (role === 'admin' && adminToken) {
@@ -74,17 +144,60 @@ export default function App() {
     if (role === 'admin') {
       setAdminToken(token);
       setView('admin');
+      void flushOfflineQueues({adminToken: token, devToken}).then((synced) => {
+        if (synced) void loadBootstrap();
+      });
     } else {
       setDevToken(token);
       setView('dev');
+      void flushOfflineQueues({adminToken, devToken: token}).then((synced) => {
+        if (synced) void loadBootstrap();
+      });
     }
     setAuthModalRole(null);
   };
 
   const handleSettingsUpdated = (nextSettings: AppSettings) => {
-    setBootstrap((prev) => (prev ? {...prev, settings: nextSettings} : prev));
-    void loadBootstrap();
+    setBootstrap((prev) => {
+      if (!prev) return prev;
+      const updated = {...prev, settings: nextSettings};
+      void saveOfflineBootstrap(updated);
+      return updated;
+    });
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void loadBootstrap();
+    }
   };
+
+  const handleScanRecorded = useCallback(
+    (log?: AttendanceLog) => {
+      if (!log) {
+        void loadBootstrap();
+        return;
+      }
+      void appendLogToOfflineCache(log);
+      setBootstrap((prev) => {
+        if (!prev) return prev;
+        const alreadyPresentToday = prev.recentLogs.some(
+          (existing) => existing.studentId === log.studentId && existing.date === prev.todayDate,
+        );
+        const nextLogs = [log, ...prev.recentLogs.filter((l) => l.id !== log.id)].slice(0, 25);
+        const nextPresent = alreadyPresentToday
+          ? prev.stats.presentToday
+          : Math.min(prev.stats.totalStudents, prev.stats.presentToday + 1);
+        return {
+          ...prev,
+          recentLogs: nextLogs,
+          stats: {
+            ...prev.stats,
+            presentToday: nextPresent,
+            absentToday: Math.max(0, prev.stats.totalStudents - nextPresent),
+          },
+        };
+      });
+    },
+    [loadBootstrap],
+  );
 
   return (
     <div className="min-h-screen bg-[#F8FAF9] text-slate-900 flex flex-col">
@@ -100,7 +213,7 @@ export default function App() {
             <span className="inline-flex w-7 h-7 rounded-lg bg-[#0E6B3D] text-white items-center justify-center text-xs font-extrabold">
               <QrCode className="w-4 h-4 text-orange-400" />
             </span>
-            <span>EDU</span>
+            <span>EDUKA</span>
           </button>
 
           {/* Zone 2: Clean single-line text nav links */}
@@ -169,7 +282,7 @@ export default function App() {
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-24 md:pb-12">
         {loading && !bootstrap ? (
           <div className="rounded-3xl border border-slate-200 bg-white p-12 text-center">
-            <p className="text-sm font-semibold text-slate-700">Initialisation de l’application EDU...</p>
+            <p className="text-sm font-semibold text-slate-700">Initialisation de l’application EDUKA...</p>
           </div>
         ) : loadError && !bootstrap ? (
           <div className="rounded-3xl border border-red-200 bg-red-50 p-8 text-center space-y-3">
@@ -194,7 +307,7 @@ export default function App() {
             )}
 
             {view === 'scanner' && (
-              <ScannerView data={bootstrap} onScanRecorded={() => void loadBootstrap()} />
+              <ScannerView data={bootstrap} onScanRecorded={handleScanRecorded} />
             )}
 
             {view === 'admin' && adminToken && (

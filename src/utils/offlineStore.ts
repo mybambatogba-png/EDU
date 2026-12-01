@@ -1,0 +1,795 @@
+import type {
+  AppSettings,
+  AttendanceLog,
+  AttendanceStatus,
+  OfflinePackResponse,
+  PeriodEvaluation,
+  PublicBootstrapData,
+  PublicStudentCard,
+  ScanResponse,
+  Student,
+  TuitionStatus,
+} from '../types';
+
+const DB_NAME = 'edu-offline-db';
+const DB_VERSION = 1;
+const STORE_NAME = 'kv';
+
+const KEY_BOOTSTRAP = 'bootstrap';
+const KEY_STUDENTS = 'students';
+const KEY_LOGS = 'attendanceLogs';
+const KEY_PENDING_SCANS = 'pendingScans';
+const KEY_PENDING_ADMIN_OPS = 'pendingAdminOps';
+const KEY_PENDING_DEV_SETTINGS = 'pendingDevSettings';
+
+export interface PendingOfflineScan {
+  id: string;
+  qrPayload: string;
+  source: AttendanceLog['source'];
+  timestamp: string;
+  date: string;
+}
+
+export type PendingAdminOp =
+  | {id: string; type: 'create'; payload: Record<string, unknown>}
+  | {id: string; type: 'update'; studentId: string; payload: Record<string, unknown>}
+  | {id: string; type: 'delete'; studentId: string}
+  | {id: string; type: 'import'; rows: Array<Record<string, unknown>>}
+  | {id: string; type: 'attendance'; studentId: string; status: AttendanceStatus; date: string};
+
+export interface OfflineSyncState {
+  pendingCount: number;
+  syncing: boolean;
+}
+
+const memoryFallback = new Map<string, unknown>();
+const listeners = new Set<(state: OfflineSyncState) => void>();
+let currentSyncState: OfflineSyncState = {pendingCount: 0, syncing: false};
+let flushInProgress: Promise<boolean> | null = null;
+
+function openIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGet<T>(key: string): Promise<T | null> {
+  const db = await openIdb();
+  if (!db) {
+    return (memoryFallback.get(key) as T | undefined) ?? null;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const val = req.result as T | undefined;
+        resolve(val ?? null);
+      };
+      req.onerror = () => resolve((memoryFallback.get(key) as T | undefined) ?? null);
+    } catch {
+      resolve((memoryFallback.get(key) as T | undefined) ?? null);
+    }
+  });
+}
+
+async function idbSet<T>(key: string, value: T): Promise<void> {
+  memoryFallback.set(key, value);
+  const db = await openIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function notifyListeners(): void {
+  for (const cb of listeners) {
+    cb(currentSyncState);
+  }
+}
+
+export async function refreshPendingCount(): Promise<number> {
+  const [scans, adminOps, devSettings] = await Promise.all([
+    idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS),
+    idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS),
+    idbGet<AppSettings>(KEY_PENDING_DEV_SETTINGS),
+  ]);
+  const count = (scans?.length || 0) + (adminOps?.length || 0) + (devSettings ? 1 : 0);
+  currentSyncState = {...currentSyncState, pendingCount: count};
+  notifyListeners();
+  return count;
+}
+
+export function subscribeOfflineSyncState(listener: (state: OfflineSyncState) => void): () => void {
+  listeners.add(listener);
+  listener(currentSyncState);
+  void refreshPendingCount();
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function getTodayDateLocal(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function computeTuitionStatusLocal(montantTotal: number, montantPaye: number): TuitionStatus {
+  if (montantTotal <= 0) return 'paye';
+  if (montantPaye >= montantTotal) return 'paye';
+  if (montantPaye > 0) return 'partiel';
+  return 'impaye';
+}
+
+export function evaluateUsagePeriodLocal(settings: AppSettings): PeriodEvaluation {
+  const {usagePeriod} = settings;
+  if (usagePeriod.mode === 'maintenance') {
+    return {
+      isOpen: false,
+      reason: 'Application en maintenance technique par le développeur.',
+    };
+  }
+  if (usagePeriod.mode === 'auto_period') {
+    const today = getTodayDateLocal();
+    if (usagePeriod.startDate && today < usagePeriod.startDate) {
+      return {
+        isOpen: false,
+        reason: `L’application ouvrira à partir du ${usagePeriod.startDate}.`,
+      };
+    }
+    if (usagePeriod.endDate && today > usagePeriod.endDate) {
+      return {
+        isOpen: false,
+        reason: usagePeriod.expiredMessage || 'Période d’utilisation expirée.',
+      };
+    }
+  }
+  return {
+    isOpen: true,
+    reason: 'Période d’utilisation active',
+  };
+}
+
+export function findStudentByQrOrMatriculeLocal(
+  students: Student[],
+  rawPayload: string,
+): Student | undefined {
+  const cleaned = rawPayload.replace(/[\r\n\t]+/g, '').trim();
+  if (!cleaned) return undefined;
+  const normalizedUpper = cleaned.toUpperCase();
+  const strippedPrefix = normalizedUpper.startsWith('EDUKA:')
+    ? normalizedUpper.slice(6).trim()
+    : normalizedUpper.startsWith('EDU:')
+      ? normalizedUpper.slice(4).trim()
+      : normalizedUpper;
+
+  return students.find((s) => {
+    const mat = s.matricule.trim().toUpperCase();
+    const qr = s.qrCode.trim().toUpperCase();
+    return (
+      qr === normalizedUpper ||
+      mat === normalizedUpper ||
+      mat === strippedPrefix ||
+      qr === `EDU:${strippedPrefix}` ||
+      qr === `EDUKA:${strippedPrefix}`
+    );
+  });
+}
+
+function determineBeepTypeLocal(student: Student, settings: AppSettings): 'paid' | 'unpaid' {
+  if (student.scolariteStatut === 'paye') return 'paid';
+  if (student.scolariteStatut === 'partiel' && settings.usagePeriod.allowPartialTuitionBeepPositive) {
+    return 'paid';
+  }
+  return 'unpaid';
+}
+
+function toDemoCards(students: Student[]): PublicStudentCard[] {
+  return students.slice(0, 8).map((s) => ({
+    id: s.id,
+    matricule: s.matricule,
+    qrCode: s.qrCode,
+    nom: s.nom,
+    prenom: s.prenom,
+    classe: s.classe,
+    photoUrl: s.photoUrl,
+    scolariteStatut: s.scolariteStatut,
+    montantTotal: s.montantTotal,
+    montantPaye: s.montantPaye,
+  }));
+}
+
+function rebuildStats(
+  students: Student[],
+  logs: AttendanceLog[],
+  todayDate: string,
+): PublicBootstrapData['stats'] {
+  const presentIds = new Set(
+    logs.filter((l) => l.date === todayDate && l.status === 'present').map((l) => l.studentId),
+  );
+  const paidCount = students.filter((s) => s.scolariteStatut === 'paye').length;
+  const partialCount = students.filter((s) => s.scolariteStatut === 'partiel').length;
+  const unpaidCount = students.filter((s) => s.scolariteStatut === 'impaye').length;
+  return {
+    totalStudents: students.length,
+    presentToday: presentIds.size,
+    absentToday: Math.max(0, students.length - presentIds.size),
+    paidCount,
+    partialCount,
+    unpaidCount,
+  };
+}
+
+export async function saveOfflineBootstrap(bootstrap: PublicBootstrapData): Promise<void> {
+  await idbSet(KEY_BOOTSTRAP, bootstrap);
+}
+
+export async function loadOfflineBootstrap(): Promise<PublicBootstrapData | null> {
+  const cached = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  if (!cached) return null;
+  const today = getTodayDateLocal();
+  const students = await idbGet<Student[]>(KEY_STUDENTS);
+  const logs = await idbGet<AttendanceLog[]>(KEY_LOGS);
+  if (Array.isArray(students)) {
+    const mergedLogs = (logs || cached.recentLogs || []).filter((l) => l.date === today);
+    return {
+      ...cached,
+      todayDate: today,
+      period: evaluateUsagePeriodLocal(cached.settings),
+      recentLogs: mergedLogs.slice(0, 25),
+      demoCards: toDemoCards(students),
+      stats: rebuildStats(students, mergedLogs, today),
+    };
+  }
+  return {
+    ...cached,
+    period: evaluateUsagePeriodLocal(cached.settings),
+  };
+}
+
+export async function saveOfflinePack(pack: OfflinePackResponse): Promise<void> {
+  const existingLogs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  const pendingScans = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
+  const pendingIds = new Set(pendingScans.map((p) => p.id));
+
+  // Preserve locally queued offline logs that haven't synced yet
+  const unsyncedLogs = existingLogs.filter((l) => pendingIds.has(l.id));
+  const mergedMap = new Map<string, AttendanceLog>();
+  for (const log of [...unsyncedLogs, ...pack.recentLogs]) {
+    mergedMap.set(log.id, log);
+  }
+  const mergedLogs = Array.from(mergedMap.values())
+    .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1))
+    .slice(0, 500);
+
+  await Promise.all([
+    idbSet(KEY_STUDENTS, pack.students),
+    idbSet(KEY_LOGS, mergedLogs),
+  ]);
+}
+
+export async function saveOfflineStudents(students: Student[]): Promise<void> {
+  await idbSet(KEY_STUDENTS, students);
+}
+
+export async function loadOfflineStudents(): Promise<Student[]> {
+  return (await idbGet<Student[]>(KEY_STUDENTS)) || [];
+}
+
+export async function appendLogToOfflineCache(log: AttendanceLog): Promise<void> {
+  const logs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  const nextLogs = [log, ...logs.filter((l) => l.id !== log.id)].slice(0, 500);
+  await idbSet(KEY_LOGS, nextLogs);
+
+  const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  if (boot) {
+    const students = (await idbGet<Student[]>(KEY_STUDENTS)) || [];
+    const today = getTodayDateLocal();
+    const todayLogs = nextLogs.filter((l) => l.date === today);
+    const updatedBoot: PublicBootstrapData = {
+      ...boot,
+      todayDate: today,
+      recentLogs: todayLogs.slice(0, 25),
+      stats:
+        students.length > 0
+          ? rebuildStats(students, todayLogs, today)
+          : {
+              ...boot.stats,
+              presentToday: Math.min(
+                boot.stats.totalStudents,
+                new Set(todayLogs.filter((l) => l.status === 'present').map((l) => l.studentId)).size,
+              ),
+            },
+    };
+    await idbSet(KEY_BOOTSTRAP, updatedBoot);
+  }
+}
+
+export async function performOfflineScan(
+  qrPayload: string,
+  source: AttendanceLog['source'],
+): Promise<ScanResponse> {
+  const cleaned = qrPayload.trim();
+  if (!cleaned) {
+    return {found: false, message: 'Code QR vide ou illisible.'};
+  }
+
+  const bootstrap = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  const students = (await idbGet<Student[]>(KEY_STUDENTS)) || [];
+
+  if (!bootstrap) {
+    return {
+      found: false,
+      message: 'Aucune donnée locale enregistrée. Ouvrez EDUKA une fois avec connexion pour charger la base.',
+    };
+  }
+
+  const period = evaluateUsagePeriodLocal(bootstrap.settings);
+  if (!period.isOpen) {
+    return {
+      found: false,
+      periodBlocked: true,
+      message: period.reason,
+      sound: bootstrap.settings.sound,
+    };
+  }
+
+  const student = findStudentByQrOrMatriculeLocal(students, cleaned);
+  if (!student) {
+    return {
+      found: false,
+      notRegistered: true,
+      message: `NON ENREGISTRE — L’élève ou l’étudiant (« ${cleaned} ») n’est pas enregistré dans la base de données.`,
+      sound: bootstrap.settings.sound,
+    };
+  }
+
+  const beepType = determineBeepTypeLocal(student, bootstrap.settings);
+  const today = getTodayDateLocal();
+  const nowIso = new Date().toISOString();
+  const logId = `log-off-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const log: AttendanceLog = {
+    id: logId,
+    studentId: student.id,
+    matricule: student.matricule,
+    nomComplet: `${student.prenom} ${student.nom}`.trim(),
+    classe: student.classe,
+    photoUrl: student.photoUrl,
+    date: today,
+    timestamp: nowIso,
+    status: 'present',
+    tuitionStatusAtScan: student.scolariteStatut,
+    beepType,
+    source,
+  };
+
+  await appendLogToOfflineCache(log);
+
+  const queue = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
+  queue.push({
+    id: logId,
+    qrPayload: cleaned,
+    source,
+    timestamp: nowIso,
+    date: today,
+  });
+  await idbSet(KEY_PENDING_SCANS, queue);
+  await refreshPendingCount();
+
+  return {
+    found: true,
+    message:
+      beepType === 'paid'
+        ? 'Scolarité validée (hors-ligne) — Accès autorisé et présence mémorisée.'
+        : 'Scolarité non soldée (hors-ligne) — Alerte paiement et passage mémorisé.',
+    student,
+    log,
+    beepType,
+    sound: bootstrap.settings.sound,
+  };
+}
+
+// Offline Admin & Developer operations (used seamlessly when session drops offline)
+export async function offlineSaveStudent(
+  payload: {
+    matricule: string;
+    nom: string;
+    prenom: string;
+    classe: string;
+    dateNaissance: string;
+    telephoneParent: string;
+    photoUrl: string;
+    montantTotal: number;
+    montantPaye: number;
+  },
+  existingId?: string,
+): Promise<{ok: boolean; student?: Student; error?: string}> {
+  const students = await loadOfflineStudents();
+  const matricule = payload.matricule.trim().toUpperCase();
+  const nom = payload.nom.trim().toUpperCase();
+  const prenom = payload.prenom.trim();
+  const classe = payload.classe.trim();
+
+  if (!matricule || !nom || !prenom || !classe) {
+    return {ok: false, error: 'Matricule, nom, prénom et classe sont obligatoires.'};
+  }
+
+  const dup = students.find(
+    (s) => s.matricule.toUpperCase() === matricule && s.id !== existingId,
+  );
+  if (dup) {
+    return {ok: false, error: `Un élève avec le matricule ${matricule} existe déjà.`};
+  }
+
+  const montantTotal = Math.max(0, Math.round(Number(payload.montantTotal) || 0));
+  const montantPaye = Math.max(0, Math.round(Number(payload.montantPaye) || 0));
+  const nowIso = new Date().toISOString();
+
+  let saved: Student;
+  let nextStudents: Student[];
+
+  if (existingId) {
+    const prev = students.find((s) => s.id === existingId);
+    if (!prev) return {ok: false, error: 'Élève introuvable.'};
+    saved = {
+      ...prev,
+      matricule,
+      qrCode: `EDU:${matricule}`,
+      nom,
+      prenom,
+      classe,
+      dateNaissance: payload.dateNaissance.trim(),
+      telephoneParent: payload.telephoneParent.trim(),
+      photoUrl: payload.photoUrl,
+      montantTotal,
+      montantPaye,
+      scolariteStatut: computeTuitionStatusLocal(montantTotal, montantPaye),
+      updatedAt: nowIso,
+    };
+    nextStudents = students.map((s) => (s.id === existingId ? saved : s));
+  } else {
+    saved = {
+      id: `stu-off-${Date.now().toString(36)}`,
+      matricule,
+      qrCode: `EDU:${matricule}`,
+      nom,
+      prenom,
+      classe,
+      dateNaissance: payload.dateNaissance.trim(),
+      telephoneParent: payload.telephoneParent.trim(),
+      photoUrl: payload.photoUrl,
+      montantTotal,
+      montantPaye,
+      scolariteStatut: computeTuitionStatusLocal(montantTotal, montantPaye),
+      actif: true,
+      updatedAt: nowIso,
+    };
+    nextStudents = [saved, ...students];
+  }
+
+  await saveOfflineStudents(nextStudents);
+
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push(
+    existingId
+      ? {id: `op-${Date.now()}`, type: 'update', studentId: existingId, payload}
+      : {id: `op-${Date.now()}`, type: 'create', payload},
+  );
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+
+  return {ok: true, student: saved};
+}
+
+export async function offlineDeleteStudent(studentId: string): Promise<void> {
+  const students = await loadOfflineStudents();
+  await saveOfflineStudents(students.filter((s) => s.id !== studentId));
+
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push({id: `op-${Date.now()}`, type: 'delete', studentId});
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+}
+
+export async function offlineImportExcelStudents(
+  rows: Array<Record<string, unknown>>,
+): Promise<{added: number; updated: number}> {
+  const students = [...(await loadOfflineStudents())];
+  let added = 0;
+  let updated = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const raw of rows) {
+    const matricule = String(raw.matricule || '').trim().toUpperCase();
+    const nom = String(raw.nom || '').trim().toUpperCase();
+    const prenom = String(raw.prenom || '').trim();
+    const classe = String(raw.classe || '').trim();
+    if (!matricule || !nom || !prenom || !classe) continue;
+
+    const montantTotal = Math.max(0, Math.round(Number(raw.montantTotal) || 0));
+    const montantPaye = Math.max(0, Math.round(Number(raw.montantPaye) || 0));
+    const idx = students.findIndex((s) => s.matricule.toUpperCase() === matricule);
+    if (idx >= 0) {
+      const prev = students[idx];
+      students[idx] = {
+        ...prev,
+        matricule,
+        qrCode: `EDU:${matricule}`,
+        nom,
+        prenom,
+        classe,
+        dateNaissance: String(raw.dateNaissance || prev.dateNaissance || '').trim(),
+        telephoneParent: String(raw.telephoneParent || prev.telephoneParent || '').trim(),
+        montantTotal,
+        montantPaye,
+        scolariteStatut: computeTuitionStatusLocal(montantTotal, montantPaye),
+        updatedAt: nowIso,
+      };
+      updated++;
+    } else {
+      students.unshift({
+        id: `stu-off-${Date.now().toString(36)}-${added}`,
+        matricule,
+        qrCode: `EDU:${matricule}`,
+        nom,
+        prenom,
+        classe,
+        dateNaissance: String(raw.dateNaissance || '').trim(),
+        telephoneParent: String(raw.telephoneParent || '').trim(),
+        photoUrl: '',
+        montantTotal,
+        montantPaye,
+        scolariteStatut: computeTuitionStatusLocal(montantTotal, montantPaye),
+        actif: true,
+        updatedAt: nowIso,
+      });
+      added++;
+    }
+  }
+
+  await saveOfflineStudents(students);
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push({id: `op-${Date.now()}`, type: 'import', rows});
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+
+  return {added, updated};
+}
+
+export async function offlineBuildAttendanceForDate(dateStr: string): Promise<{
+  snapshot: Array<{student: Student; status: AttendanceStatus; latestLog: AttendanceLog | null}>;
+  logs: AttendanceLog[];
+}> {
+  const students = await loadOfflineStudents();
+  const allLogs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  const dayLogs = allLogs
+    .filter((l) => l.date === dateStr)
+    .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+
+  const latestByStudent = new Map<string, AttendanceLog>();
+  for (const log of dayLogs) {
+    if (!latestByStudent.has(log.studentId)) {
+      latestByStudent.set(log.studentId, log);
+    }
+  }
+
+  const snapshot = students.map((student) => {
+    const latest = latestByStudent.get(student.id) || null;
+    return {
+      student,
+      status: latest ? latest.status : ('absent' as AttendanceStatus),
+      latestLog: latest,
+    };
+  });
+
+  return {snapshot, logs: dayLogs};
+}
+
+export async function offlineMarkAttendance(
+  studentId: string,
+  status: AttendanceStatus,
+  dateStr: string,
+): Promise<void> {
+  const students = await loadOfflineStudents();
+  const student = students.find((s) => s.id === studentId);
+  const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  if (!student || !boot) return;
+
+  const log: AttendanceLog = {
+    id: `log-off-${Date.now().toString(36)}`,
+    studentId: student.id,
+    matricule: student.matricule,
+    nomComplet: `${student.prenom} ${student.nom}`.trim(),
+    classe: student.classe,
+    photoUrl: student.photoUrl,
+    date: dateStr,
+    timestamp: new Date().toISOString(),
+    status,
+    tuitionStatusAtScan: student.scolariteStatut,
+    beepType: determineBeepTypeLocal(student, boot.settings),
+    source: 'manual_admin',
+  };
+
+  await appendLogToOfflineCache(log);
+
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push({id: `op-${Date.now()}`, type: 'attendance', studentId, status, date: dateStr});
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+}
+
+export async function offlineSaveDevSettings(settings: AppSettings): Promise<void> {
+  const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  if (boot) {
+    await idbSet(KEY_BOOTSTRAP, {
+      ...boot,
+      settings,
+      period: evaluateUsagePeriodLocal(settings),
+    });
+  }
+  await idbSet(KEY_PENDING_DEV_SETTINGS, settings);
+  await refreshPendingCount();
+}
+
+export async function flushOfflineQueues(tokens?: {
+  adminToken?: string | null;
+  devToken?: string | null;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  if (flushInProgress) {
+    return flushInProgress;
+  }
+
+  flushInProgress = (async () => {
+    let anySynced = false;
+    currentSyncState = {...currentSyncState, syncing: true};
+    notifyListeners();
+
+    try {
+      // 1. Sync pending QR / manual scans (public sync endpoint)
+      const pendingScans = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
+      if (pendingScans.length > 0) {
+        const res = await fetch('/api/sync/scans', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({items: pendingScans}),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {syncedIds?: string[]};
+          const syncedSet = new Set(data.syncedIds || []);
+          const remaining = pendingScans.filter((s) => !syncedSet.has(s.id));
+          await idbSet(KEY_PENDING_SCANS, remaining);
+          if (syncedSet.size > 0) anySynced = true;
+        }
+      }
+
+      // 2. Sync pending Admin ops if admin token is available
+      const adminToken = tokens?.adminToken || tokens?.devToken;
+      const pendingAdminOps = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+      if (adminToken && pendingAdminOps.length > 0) {
+        const remainingOps: PendingAdminOp[] = [];
+        for (const op of pendingAdminOps) {
+          try {
+            let res: Response;
+            if (op.type === 'create') {
+              res = await fetch('/api/admin/students', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify(op.payload),
+              });
+            } else if (op.type === 'update') {
+              res = await fetch(`/api/admin/students/${encodeURIComponent(op.studentId)}`, {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify(op.payload),
+              });
+            } else if (op.type === 'delete') {
+              res = await fetch(`/api/admin/students/${encodeURIComponent(op.studentId)}`, {
+                method: 'DELETE',
+                headers: {Authorization: `Bearer ${adminToken}`},
+              });
+            } else if (op.type === 'import') {
+              res = await fetch('/api/admin/students/import', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({rows: op.rows}),
+              });
+            } else {
+              res = await fetch('/api/admin/attendance/mark', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({
+                  studentId: op.studentId,
+                  status: op.status,
+                  date: op.date,
+                }),
+              });
+            }
+
+            if (res.ok || res.status === 404 || res.status === 409) {
+              anySynced = true;
+            } else {
+              remainingOps.push(op);
+            }
+          } catch {
+            remainingOps.push(op);
+          }
+        }
+        await idbSet(KEY_PENDING_ADMIN_OPS, remainingOps);
+      }
+
+      // 3. Sync pending Dev settings if dev token is available
+      const devToken = tokens?.devToken;
+      const pendingDev = await idbGet<AppSettings>(KEY_PENDING_DEV_SETTINGS);
+      if (devToken && pendingDev) {
+        try {
+          const res = await fetch('/api/dev/settings', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${devToken}`,
+            },
+            body: JSON.stringify(pendingDev),
+          });
+          if (res.ok) {
+            await idbSet(KEY_PENDING_DEV_SETTINGS, null);
+            anySynced = true;
+          }
+        } catch {
+          // keep queued
+        }
+      }
+    } catch {
+      // network still unavailable
+    } finally {
+      flushInProgress = null;
+      await refreshPendingCount();
+      currentSyncState = {...currentSyncState, syncing: false};
+      notifyListeners();
+    }
+
+    return anySynced;
+  })();
+
+  return flushInProgress;
+}

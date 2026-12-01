@@ -11,6 +11,7 @@ import type {
   AuthRole,
   BeepDefinition,
   BeepWaveform,
+  OfflinePackResponse,
   PublicBootstrapData,
   PublicStudentCard,
   ScanResponse,
@@ -190,6 +191,103 @@ async function startServer(): Promise<void> {
       todayDate: today,
     };
     res.json(payload);
+  });
+
+  // Offline Synchronization Pack (caches full student roster + settings locally for offline mode)
+  app.get('/api/public/offline-pack', (_req, res) => {
+    const db = loadDb();
+    const today = getTodayDateStr();
+    const period = evaluateUsagePeriod(db.settings);
+    const recentLogs = db.attendanceLogs
+      .filter((l) => l.date === today)
+      .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1))
+      .slice(0, 100);
+
+    const payload: OfflinePackResponse = {
+      settings: db.settings,
+      period,
+      students: db.students,
+      recentLogs,
+      todayDate: today,
+    };
+    res.json(payload);
+  });
+
+  // Batch sync for scans recorded offline
+  app.post('/api/sync/scans', (req, res) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      res.json({syncedIds: [], syncedCount: 0});
+      return;
+    }
+
+    const db = loadDb();
+    const existingIds = new Set(db.attendanceLogs.map((l) => l.id));
+    const syncedIds: string[] = [];
+    let added = 0;
+
+    for (const raw of items.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const logId = sanitizeString(raw.id, 60);
+      const qrPayload = sanitizeString(raw.qrPayload, 250);
+      if (!logId || !qrPayload) continue;
+
+      if (existingIds.has(logId)) {
+        syncedIds.push(logId);
+        continue;
+      }
+
+      const student = findStudentByQrOrMatricule(db.students, qrPayload);
+      if (!student) {
+        // Acknowledge unknown scan item so queue doesn't stall forever
+        syncedIds.push(logId);
+        continue;
+      }
+
+      const sourceRaw = raw.source;
+      const source: AttendanceLog['source'] =
+        sourceRaw === 'manual_admin' || sourceRaw === 'qr_image' ? sourceRaw : 'qr_front_camera';
+
+      const dateStr =
+        typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date)
+          ? raw.date
+          : getTodayDateStr();
+      const ts =
+        typeof raw.timestamp === 'string' && !Number.isNaN(Date.parse(raw.timestamp))
+          ? raw.timestamp
+          : new Date().toISOString();
+
+      const beepType = determineBeepType(student, db.settings);
+      const log: AttendanceLog = {
+        id: logId,
+        studentId: student.id,
+        matricule: student.matricule,
+        nomComplet: `${student.prenom} ${student.nom}`.trim(),
+        classe: student.classe,
+        photoUrl: student.photoUrl,
+        date: dateStr,
+        timestamp: ts,
+        status: 'present',
+        tuitionStatusAtScan: student.scolariteStatut,
+        beepType,
+        source,
+      };
+
+      db.attendanceLogs.unshift(log);
+      existingIds.add(logId);
+      syncedIds.push(logId);
+      added++;
+    }
+
+    if (added > 0) {
+      db.attendanceLogs.sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+      if (db.attendanceLogs.length > 5000) {
+        db.attendanceLogs = db.attendanceLogs.slice(0, 5000);
+      }
+      saveDb(db);
+    }
+
+    res.json({syncedIds, syncedCount: added});
   });
 
   // QR Scan Endpoint (logs attendance & returns tuition beep type)
@@ -718,11 +816,11 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`EDU server listening on http://0.0.0.0:${PORT}`);
+    console.log(`EDUKA server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start EDU server:', err);
+  console.error('Failed to start EDUKA server:', err);
   process.exit(1);
 });

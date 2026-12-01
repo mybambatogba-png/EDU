@@ -82,7 +82,7 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
             <div className="space-y-5">
               {/* Establishment Header Line */}
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-semibold text-emerald-800">
-                <span>Application Mobile EDU</span>
+                <span>Application Mobile EDUKA</span>
                 <span aria-hidden="true" className="text-slate-300">/</span>
                 <span>{settings.academicYear}</span>
                 <span aria-hidden="true" className="text-slate-300">/</span>
@@ -188,12 +188,12 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
               <div className="flex items-center gap-3 mb-2">
                 <img
                   src="/src/assets/images/edu_app_emblem_1795952716637.jpg"
-                  alt="Emblème EDU"
+                  alt="Emblème EDUKA"
                   referrerPolicy="no-referrer"
                   className="w-11 h-11 rounded-xl object-cover border border-white/25"
                 />
                 <div>
-                  <p className="text-sm font-bold leading-tight">EDU Mobile</p>
+                  <p className="text-sm font-bold leading-tight">EDUKA Mobile</p>
                   <p className="text-xs text-emerald-100">Etudiants et élèves des établissements</p>
                 </div>
               </div>
