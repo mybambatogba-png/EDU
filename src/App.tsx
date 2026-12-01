@@ -1,8 +1,9 @@
 import {useCallback, useEffect, useState} from 'react';
-import {Code2, Home, QrCode, ScanFace, ShieldCheck} from 'lucide-react';
+import {Code2, Home, ScanFace, ShieldCheck} from 'lucide-react';
 import {AdminDashboard} from './components/AdminDashboard';
 import {AuthModal} from './components/AuthModal';
 import {DeveloperPanel} from './components/DeveloperPanel';
+import {EdukaLogo} from './components/EdukaLogo';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PresentationView} from './components/PresentationView';
 import {ScannerView} from './components/ScannerView';
@@ -208,12 +209,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setView('presentation')}
-            className="text-xl font-display font-extrabold tracking-tight text-[#0E6B3D] whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-2"
+            className="whitespace-nowrap shrink-0 cursor-pointer flex items-center"
+            aria-label="Accueil EDUKA"
           >
-            <span className="inline-flex w-7 h-7 rounded-lg bg-[#0E6B3D] text-white items-center justify-center text-xs font-extrabold">
-              <QrCode className="w-4 h-4 text-orange-400" />
-            </span>
-            <span>EDUKA</span>
+            <EdukaLogo size={34} />
           </button>
 
           {/* Zone 2: Clean single-line text nav links */}
