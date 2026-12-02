@@ -187,10 +187,10 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
             <div className="absolute inset-0 bg-gradient-to-t from-emerald-950/90 via-emerald-950/35 to-transparent flex flex-col justify-end p-6 text-white">
               <div className="flex items-center gap-3 mb-2">
                 <img
-                  src="/src/assets/images/eduka_logo_emblem_1796138179087.jpg"
+                  src="/assets/aistudio/logo_cc8b6b33.jpg"
                   alt="Emblème EDUKA"
                   referrerPolicy="no-referrer"
-                  className="w-12 h-12 rounded-xl object-cover border border-white/30 shadow-md"
+                  className="w-12 h-12 rounded-xl object-cover bg-white p-0.5 border border-white/40 shadow-md"
                 />
                 <div>
                   <p className="text-sm font-bold leading-tight">EDUKA Mobile</p>

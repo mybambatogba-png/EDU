@@ -1,9 +1,17 @@
 import React, {useEffect, useState} from 'react';
-import {Code2, Eye, EyeOff, KeyRound, Lock, ShieldCheck, X} from 'lucide-react';
+import {Code2, Eye, EyeOff, KeyRound, Lock, ScanFace, ShieldCheck, X} from 'lucide-react';
 import type {AuthRole, AuthStatusResponse} from '../types';
+import {
+  hasAdminOfflineVerifier,
+  saveAdminOfflineVerifier,
+  verifyAdminPasscodeOffline,
+} from '../utils/offlineStore';
+
+export type AuthModalPurpose = 'dashboard' | 'scanner';
 
 interface AuthModalProps {
   role: AuthRole | null;
+  purpose?: AuthModalPurpose;
   authStatus: AuthStatusResponse;
   onClose: () => void;
   onAuthenticated: (role: AuthRole, token: string, nextStatus?: AuthStatusResponse) => void;
@@ -11,6 +19,7 @@ interface AuthModalProps {
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   role,
+  purpose = 'dashboard',
   authStatus,
   onClose,
   onAuthenticated,
@@ -26,12 +35,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setConfirmPasscode('');
     setError('');
     setShowPass(false);
-  }, [role]);
+  }, [role, purpose]);
 
   if (!role) return null;
 
   const isAdmin = role === 'admin';
+  const isScannerUnlock = isAdmin && purpose === 'scanner';
   const isConfigured = isAdmin ? authStatus.adminConfigured : authStatus.devConfigured;
+
+  const tryOfflineScannerVerify = async (enteredPasscode: string): Promise<boolean> => {
+    const hasLocal = await hasAdminOfflineVerifier();
+    if (!hasLocal) {
+      setError(
+        'Mode hors-ligne : connectez-vous une première fois en ligne avec le mot de passe administrateur pour activer l’ouverture hors-ligne du scanner.',
+      );
+      return false;
+    }
+    const validOffline = await verifyAdminPasscodeOffline(enteredPasscode);
+    if (!validOffline) {
+      setError('Mot de passe administrateur incorrect.');
+      return false;
+    }
+    onAuthenticated('admin', '');
+    return true;
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,7 +68,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!isConfigured) {
+    if (!isConfigured && (typeof navigator === 'undefined' || navigator.onLine)) {
       if (passcode.trim().length < 4) {
         setError('Le code doit contenir au moins 4 caractères.');
         return;
@@ -53,8 +80,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (isScannerUnlock) {
+        setLoading(true);
+        try {
+          await tryOfflineScannerVerify(passcode);
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
       setError(
-        'Mode hors-ligne détecté : une connexion au serveur est requise pour déverrouiller cet espace. La Présentation et le Scanner QR fonctionnent déjà 100 % hors-ligne.',
+        'Mode hors-ligne détecté : une connexion au serveur est requise pour déverrouiller cet espace.',
       );
       return;
     }
@@ -67,14 +103,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({role, passcode}),
       });
+      if (res.status >= 500 && isScannerUnlock) {
+        await tryOfflineScannerVerify(passcode);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Échec de l’authentification.');
         return;
       }
+      if (isAdmin) {
+        void saveAdminOfflineVerifier(passcode);
+      }
       onAuthenticated(role, data.token, data.status);
     } catch {
-      setError('Serveur hors ligne ou inaccessible. Le Scanner QR continue de fonctionner hors-ligne.');
+      if (isScannerUnlock) {
+        await tryOfflineScannerVerify(passcode);
+        return;
+      }
+      setError('Serveur hors ligne ou inaccessible.');
     } finally {
       setLoading(false);
     }
@@ -90,21 +137,35 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       >
         <div
           className={`px-6 py-5 flex items-center justify-between text-white ${
-            isAdmin ? 'bg-[#0E6B3D]' : 'bg-orange-600'
+            isScannerUnlock ? 'bg-orange-600' : isAdmin ? 'bg-[#0E6B3D]' : 'bg-orange-600'
           }`}
         >
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center">
-              {isAdmin ? <ShieldCheck className="w-5 h-5" /> : <Code2 className="w-5 h-5" />}
+              {isScannerUnlock ? (
+                <ScanFace className="w-5 h-5" />
+              ) : isAdmin ? (
+                <ShieldCheck className="w-5 h-5" />
+              ) : (
+                <Code2 className="w-5 h-5" />
+              )}
             </div>
             <div>
               <h2 id="auth-modal-title" className="text-base font-bold leading-tight">
-                {isAdmin ? 'Accès Administrateur' : 'Accès Développeur'}
+                {isScannerUnlock
+                  ? 'Ouverture du Scanner QR'
+                  : isAdmin
+                    ? 'Accès Administrateur'
+                    : 'Accès Développeur'}
               </h2>
               <p className="text-xs text-white/85 mt-0.5">
-                {isConfigured
-                  ? 'Saisissez votre code sécurisé pour continuer'
-                  : 'Première configuration — Définissez votre code'}
+                {isScannerUnlock
+                  ? isConfigured
+                    ? 'Mot de passe administrateur requis à chaque ouverture'
+                    : 'Première configuration — Définissez le mot de passe administrateur'
+                  : isConfigured
+                    ? 'Saisissez votre code sécurisé pour continuer'
+                    : 'Première configuration — Définissez votre code'}
               </p>
             </div>
           </div>
@@ -123,7 +184,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 text-xs text-emerald-900 leading-relaxed">
               Aucun code n’est encore défini sur le serveur. Créez maintenant le{' '}
               <strong>{isAdmin ? 'mot de passe administrateur' : 'code d’accès développeur'}</strong> pour
-              verrouiller cet espace.
+              {isScannerUnlock ? ' protéger l’ouverture du scanner et l’espace administrateur.' : ' verrouiller cet espace.'}
             </div>
           )}
 
@@ -141,7 +202,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
                 autoFocus
-                placeholder={isConfigured ? 'Entrez votre code...' : 'Minimum 4 caractères'}
+                placeholder={isConfigured ? 'Entrez le mot de passe...' : 'Minimum 4 caractères'}
                 className="w-full min-h-[46px] pl-10 pr-12 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-orange-500"
               />
               <button
@@ -189,14 +250,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="submit"
               disabled={loading}
               className={`flex-1 min-h-[46px] rounded-xl text-white text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
-                isAdmin ? 'bg-[#0E6B3D] hover:bg-emerald-900' : 'bg-orange-600 hover:bg-orange-700'
+                isScannerUnlock
+                  ? 'bg-orange-600 hover:bg-orange-700'
+                  : isAdmin
+                    ? 'bg-[#0E6B3D] hover:bg-emerald-900'
+                    : 'bg-orange-600 hover:bg-orange-700'
               }`}
             >
               {loading
                 ? 'Vérification...'
-                : isConfigured
-                  ? 'Déverrouiller'
-                  : 'Enregistrer & Ouvrir'}
+                : isScannerUnlock
+                  ? isConfigured
+                    ? 'Ouvrir le Scanner'
+                    : 'Enregistrer & Ouvrir'
+                  : isConfigured
+                    ? 'Déverrouiller'
+                    : 'Enregistrer & Ouvrir'}
             </button>
           </div>
         </form>

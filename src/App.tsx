@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Code2, Home, ScanFace, ShieldCheck} from 'lucide-react';
 import {AdminDashboard} from './components/AdminDashboard';
-import {AuthModal} from './components/AuthModal';
+import {AuthModal, type AuthModalPurpose} from './components/AuthModal';
 import {DeveloperPanel} from './components/DeveloperPanel';
 import {EdukaLogo} from './components/EdukaLogo';
 import {OfflineIndicator} from './components/PWAInstallButton';
@@ -19,6 +19,7 @@ import {
   appendLogToOfflineCache,
   flushOfflineQueues,
   loadOfflineBootstrap,
+  refreshPendingCount,
   saveOfflineBootstrap,
   saveOfflinePack,
 } from './utils/offlineStore';
@@ -40,18 +41,29 @@ export default function App() {
   // Session tokens held strictly in React memory
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [devToken, setDevToken] = useState<string | null>(null);
-  const [authModalRole, setAuthModalRole] = useState<AuthRole | null>(null);
+  const [scannerUnlocked, setScannerUnlocked] = useState(false);
+  const [authPrompt, setAuthPrompt] = useState<{
+    role: AuthRole;
+    purpose: AuthModalPurpose;
+  } | null>(null);
 
   const loadBootstrap = useCallback(async () => {
-    // Immediate offline fallback if navigator is offline
+    // True Offline-First: render local IndexedDB snapshot immediately (<50ms)
+    let hasCached = false;
+    const cached = await loadOfflineBootstrap();
+    if (cached) {
+      hasCached = true;
+      setBootstrap(cached);
+      setLoadError('');
+      setLoading(false);
+    }
+
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      const cached = await loadOfflineBootstrap();
-      if (cached) {
-        setBootstrap(cached);
-        setLoadError('');
+      if (!hasCached) {
+        setLoadError('Mode hors-ligne : ouvrez EDUKA une première fois avec connexion.');
         setLoading(false);
-        return;
       }
+      return;
     }
 
     try {
@@ -63,6 +75,9 @@ export default function App() {
       ]);
       clearTimeout(timeoutId);
 
+      if (bootRes.status >= 500) {
+        throw new Error('Serveur temporairement inaccessible.');
+      }
       if (!bootRes.ok) {
         throw new Error('Impossible de charger les données de l’établissement.');
       }
@@ -86,14 +101,16 @@ export default function App() {
         })
         .catch(() => {});
     } catch (err) {
-      const cached = await loadOfflineBootstrap();
-      if (cached) {
-        setBootstrap(cached);
-        setLoadError('');
-      } else {
-        setLoadError(
-          err instanceof Error ? err.message : 'Erreur de connexion au serveur EDUKA.',
-        );
+      if (!hasCached) {
+        const retryCached = await loadOfflineBootstrap();
+        if (retryCached) {
+          setBootstrap(retryCached);
+          setLoadError('');
+        } else {
+          setLoadError(
+            err instanceof Error ? err.message : 'Erreur de connexion au serveur EDUKA.',
+          );
+        }
       }
     } finally {
       setLoading(false);
@@ -104,36 +121,73 @@ export default function App() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
-  // Automatically flush offline queues and refresh cache when internet/server reconnects
+  const syncNow = useCallback(async () => {
+    const synced = await flushOfflineQueues({adminToken, devToken});
+    if (synced) {
+      await loadBootstrap();
+    }
+  }, [adminToken, devToken, loadBootstrap]);
+
+  // Automatically flush offline queues on reconnect, focus, visibility return, and periodic check
   useEffect(() => {
-    const syncNow = () => {
-      void flushOfflineQueues({adminToken, devToken}).then((synced) => {
-        if (synced) {
-          void loadBootstrap();
+    const handleSyncTrigger = () => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        void syncNow();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleSyncTrigger();
+      }
+    };
+
+    handleSyncTrigger();
+    window.addEventListener('online', handleSyncTrigger);
+    window.addEventListener('focus', handleSyncTrigger);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const intervalId = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void refreshPendingCount().then((pending) => {
+        if (pending > 0) {
+          void syncNow();
         }
       });
-    };
+    }, 20000);
 
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
-      syncNow();
-    }
-
-    window.addEventListener('online', syncNow);
     return () => {
-      window.removeEventListener('online', syncNow);
+      window.removeEventListener('online', handleSyncTrigger);
+      window.removeEventListener('focus', handleSyncTrigger);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(intervalId);
     };
-  }, [adminToken, devToken, loadBootstrap]);
+  }, [syncNow]);
+
+  const openPresentation = () => {
+    setScannerUnlocked(false);
+    setView('presentation');
+  };
+
+  const requestOpenScanner = () => {
+    if (view === 'scanner' && scannerUnlocked) {
+      return;
+    }
+    setAuthPrompt({role: 'admin', purpose: 'scanner'});
+  };
 
   const navigateToRole = (role: AuthRole) => {
     if (role === 'admin' && adminToken) {
+      setScannerUnlocked(false);
       setView('admin');
       return;
     }
     if (role === 'dev' && devToken) {
+      setScannerUnlocked(false);
       setView('dev');
       return;
     }
-    setAuthModalRole(role);
+    setAuthPrompt({role, purpose: 'dashboard'});
   };
 
   const handleAuthenticated = (
@@ -142,6 +196,16 @@ export default function App() {
     nextStatus?: AuthStatusResponse,
   ) => {
     if (nextStatus) setAuthStatus(nextStatus);
+    const purpose = authPrompt?.purpose || 'dashboard';
+
+    if (purpose === 'scanner') {
+      setScannerUnlocked(true);
+      setView('scanner');
+      setAuthPrompt(null);
+      return;
+    }
+
+    setScannerUnlocked(false);
     if (role === 'admin') {
       setAdminToken(token);
       setView('admin');
@@ -155,7 +219,7 @@ export default function App() {
         if (synced) void loadBootstrap();
       });
     }
-    setAuthModalRole(null);
+    setAuthPrompt(null);
   };
 
   const handleSettingsUpdated = (nextSettings: AppSettings) => {
@@ -208,7 +272,7 @@ export default function App() {
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setView('presentation')}
+            onClick={openPresentation}
             className="whitespace-nowrap shrink-0 cursor-pointer flex items-center"
             aria-label="Accueil EDUKA"
           >
@@ -219,7 +283,7 @@ export default function App() {
           <nav aria-label="Navigation principale" className="hidden md:flex items-center gap-7 text-sm font-medium">
             <button
               type="button"
-              onClick={() => setView('presentation')}
+              onClick={openPresentation}
               className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
                 view === 'presentation'
                   ? 'border-orange-600 text-slate-900 font-semibold'
@@ -230,7 +294,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setView('scanner')}
+              onClick={requestOpenScanner}
               className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
                 view === 'scanner'
                   ? 'border-orange-600 text-slate-900 font-semibold'
@@ -267,7 +331,7 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
-              onClick={() => setView('scanner')}
+              onClick={requestOpenScanner}
               className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
             >
               <ScanFace className="w-4 h-4 shrink-0" />
@@ -299,14 +363,18 @@ export default function App() {
             {view === 'presentation' && (
               <PresentationView
                 data={bootstrap}
-                onOpenScanner={() => setView('scanner')}
+                onOpenScanner={requestOpenScanner}
                 onRequestAdmin={() => navigateToRole('admin')}
                 onRequestDev={() => navigateToRole('dev')}
               />
             )}
 
-            {view === 'scanner' && (
-              <ScannerView data={bootstrap} onScanRecorded={handleScanRecorded} />
+            {view === 'scanner' && scannerUnlocked && (
+              <ScannerView
+                data={bootstrap}
+                onScanRecorded={handleScanRecorded}
+                onLockScanner={openPresentation}
+              />
             )}
 
             {view === 'admin' && adminToken && (
@@ -316,7 +384,7 @@ export default function App() {
                 onDataChanged={() => void loadBootstrap()}
                 onLogout={() => {
                   setAdminToken(null);
-                  setView('presentation');
+                  openPresentation();
                 }}
               />
             )}
@@ -329,7 +397,7 @@ export default function App() {
                 onSettingsUpdated={handleSettingsUpdated}
                 onLogout={() => {
                   setDevToken(null);
-                  setView('presentation');
+                  openPresentation();
                 }}
               />
             )}
@@ -345,7 +413,7 @@ export default function App() {
         <div className="grid grid-cols-4 h-16 items-center">
           <button
             type="button"
-            onClick={() => setView('presentation')}
+            onClick={openPresentation}
             className={`min-h-[48px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               view === 'presentation' ? 'text-orange-600' : 'text-slate-500'
             }`}
@@ -356,7 +424,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setView('scanner')}
+            onClick={requestOpenScanner}
             className={`min-h-[48px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               view === 'scanner' ? 'text-orange-600' : 'text-slate-500'
             }`}
@@ -389,15 +457,16 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Authentication Modal for Admin / Developer */}
+      {/* Authentication Modal for Admin / Developer / Scanner Lock */}
       <AuthModal
-        role={authModalRole}
+        role={authPrompt?.role ?? null}
+        purpose={authPrompt?.purpose ?? 'dashboard'}
         authStatus={authStatus}
-        onClose={() => setAuthModalRole(null)}
+        onClose={() => setAuthPrompt(null)}
         onAuthenticated={handleAuthenticated}
       />
 
-      <OfflineIndicator />
+      <OfflineIndicator onSyncNow={() => void syncNow()} />
     </div>
   );
 }

@@ -1,6 +1,20 @@
 import type {BeepDefinition, BeepWaveform, SoundProfile, SoundSettings} from '../types';
 
 let sharedAudioCtx: AudioContext | null = null;
+let masterBusInput: GainNode | null = null;
+let masterBusCtx: AudioContext | null = null;
+
+function createSoftLimiterCurve(): Float32Array<ArrayBuffer> {
+  const samples = 2048;
+  const buffer = new ArrayBuffer(samples * Float32Array.BYTES_PER_ELEMENT);
+  const curve = new Float32Array(buffer);
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    // Soft saturation prevents harsh digital clipping while maximizing perceived loudness
+    curve[i] = Math.tanh(x * 1.35) / Math.tanh(1.35);
+  }
+  return curve;
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -17,8 +31,80 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+function getMasterBus(ctx: AudioContext): AudioNode {
+  if (masterBusInput && masterBusCtx === ctx) {
+    return masterBusInput;
+  }
+
+  const inputGain = ctx.createGain();
+  inputGain.gain.value = 1.0;
+
+  // Dynamics compressor maximizes RMS loudness on smartphone/tablet speakers
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-16, ctx.currentTime);
+  compressor.knee.setValueAtTime(10, ctx.currentTime);
+  compressor.ratio.setValueAtTime(8, ctx.currentTime);
+  compressor.attack.setValueAtTime(0.002, ctx.currentTime);
+  compressor.release.setValueAtTime(0.1, ctx.currentTime);
+
+  const makeupGain = ctx.createGain();
+  makeupGain.gain.value = 1.45;
+
+  const softLimiter = ctx.createWaveShaper();
+  softLimiter.curve = createSoftLimiterCurve();
+  softLimiter.oversample = '2x';
+
+  inputGain.connect(compressor);
+  compressor.connect(makeupGain);
+  makeupGain.connect(softLimiter);
+  softLimiter.connect(ctx.destination);
+
+  masterBusInput = inputGain;
+  masterBusCtx = ctx;
+  return inputGain;
+}
+
 export function unlockAudioContext(): void {
-  getAudioContext();
+  const ctx = getAudioContext();
+  if (ctx) {
+    getMasterBus(ctx);
+  }
+}
+
+function normalizeVolumeFactor(volumePercent: number): number {
+  const raw = Number.isFinite(volumePercent) ? volumePercent : 100;
+  return Math.min(1.5, Math.max(0, raw / 100));
+}
+
+function scheduleOscillatorTone(
+  ctx: AudioContext,
+  destination: AudioNode,
+  freq: number,
+  startOffsetSec: number,
+  durationSec: number,
+  peakGain: number,
+  type: OscillatorType,
+): void {
+  const start = ctx.currentTime + startOffsetSec;
+  const stop = start + Math.max(0.04, durationSec);
+  const attackEnd = Math.min(stop - 0.01, start + 0.004);
+  const sustainEnd = Math.max(attackEnd + 0.005, stop - 0.016);
+
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, start);
+
+  // Fast attack + full sustain plateau so short scanner beeps hit loud & clear
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.linearRampToValueAtTime(Math.max(0.001, peakGain), attackEnd);
+  gain.gain.setValueAtTime(Math.max(0.001, peakGain * 0.96), sustainEnd);
+  gain.gain.exponentialRampToValueAtTime(0.0001, stop);
+
+  osc.connect(gain);
+  gain.connect(destination);
+  osc.start(start);
+  osc.stop(stop + 0.02);
 }
 
 function playTone(
@@ -29,25 +115,143 @@ function playTone(
   gainLevel: number,
   type: OscillatorType,
 ): void {
-  const start = ctx.currentTime + startOffsetSec;
-  const stop = start + durationSec;
+  const bus = getMasterBus(ctx);
+  scheduleOscillatorTone(ctx, bus, freq, startOffsetSec, durationSec, gainLevel, type);
 
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, start);
-
-  gain.gain.setValueAtTime(0.0001, start);
-  gain.gain.exponentialRampToValueAtTime(Math.max(0.001, gainLevel), start + 0.015);
-  gain.gain.exponentialRampToValueAtTime(0.0001, stop);
-
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(start);
-  osc.stop(stop + 0.02);
+  // Add upper harmonic presence so sine/triangle & low frequencies project loudly on mobile speakers
+  const overtoneFreq = freq * 2;
+  if (overtoneFreq <= 4400) {
+    let overtoneRatio = 0;
+    if (type === 'sine') {
+      overtoneRatio = 0.38;
+    } else if (type === 'triangle') {
+      overtoneRatio = 0.3;
+    } else if (freq < 360) {
+      overtoneRatio = 0.42;
+    }
+    if (overtoneRatio > 0) {
+      scheduleOscillatorTone(
+        ctx,
+        bus,
+        overtoneFreq,
+        startOffsetSec,
+        durationSec,
+        gainLevel * overtoneRatio,
+        'triangle',
+      );
+    }
+  }
 }
 
 let activeCustomAudio: HTMLAudioElement | null = null;
+let activeBufferSource: AudioBufferSourceNode | null = null;
+const decodedAudioBufferCache = new Map<string, AudioBuffer>();
+
+function stopActiveCustomPlayback(): void {
+  if (activeCustomAudio) {
+    try {
+      activeCustomAudio.pause();
+      activeCustomAudio.currentTime = 0;
+    } catch {
+      // ignore
+    }
+    activeCustomAudio = null;
+  }
+  if (activeBufferSource) {
+    try {
+      activeBufferSource.stop();
+    } catch {
+      // ignore
+    }
+    activeBufferSource = null;
+  }
+}
+
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer | null {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  const meta = dataUrl.slice(0, commaIdx);
+  const payload = dataUrl.slice(commaIdx + 1);
+  if (!/;base64/i.test(meta)) return null;
+  const binary = atob(payload);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function playCustomAudioAmplified(
+  dataUrl: string,
+  volFactor: number,
+  fallbackBeep: BeepDefinition,
+): Promise<void> {
+  const ctx = getAudioContext();
+  if (ctx) {
+    try {
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      let buffer = decodedAudioBufferCache.get(dataUrl);
+      if (!buffer) {
+        let arrayBuf = dataUrlToArrayBuffer(dataUrl);
+        if (!arrayBuf) {
+          const resp = await fetch(dataUrl);
+          arrayBuf = await resp.arrayBuffer();
+        }
+        buffer = await ctx.decodeAudioData(arrayBuf.slice(0));
+        if (decodedAudioBufferCache.size > 20) {
+          decodedAudioBufferCache.clear();
+        }
+        decodedAudioBufferCache.set(dataUrl, buffer);
+      }
+
+      stopActiveCustomPlayback();
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+
+      const gain = ctx.createGain();
+      gain.gain.value = Math.min(2.8, volFactor * 1.85);
+
+      const bus = getMasterBus(ctx);
+      source.connect(gain);
+      gain.connect(bus);
+
+      activeBufferSource = source;
+      source.onended = () => {
+        if (activeBufferSource === source) {
+          activeBufferSource = null;
+        }
+      };
+      source.start(0);
+      return;
+    } catch {
+      // Fall back to HTMLAudioElement below
+    }
+  }
+
+  if (typeof Audio !== 'undefined') {
+    try {
+      stopActiveCustomPlayback();
+      const audio = new Audio(dataUrl);
+      audio.volume = Math.min(1, volFactor);
+      activeCustomAudio = audio;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          playSynthesizedBeep(fallbackBeep, volFactor);
+        });
+      }
+      return;
+    } catch {
+      playSynthesizedBeep(fallbackBeep, volFactor);
+      return;
+    }
+  }
+
+  playSynthesizedBeep(fallbackBeep, volFactor);
+}
 
 export const MAX_BEEP_AUDIO_BYTES = 1_800_000;
 
@@ -76,16 +280,17 @@ export function readAudioFileAsDataUrl(file: File): Promise<{dataUrl: string; fi
   });
 }
 
-function playSynthesizedBeep(beep: BeepDefinition, normalizedVol: number): void {
+function playSynthesizedBeep(beep: BeepDefinition, volFactor: number): void {
   const ctx = getAudioContext();
-  if (!ctx || normalizedVol <= 0.005) return;
+  if (!ctx || volFactor <= 0.005) return;
 
   const pulses = Math.min(4, Math.max(1, Math.round(beep.pulseCount || 1)));
   const pulseSec = Math.max(0.05, (beep.durationMs || 180) / 1000);
   const gapSec = Math.max(0.03, (beep.gapMs || 70) / 1000);
   const f1 = Math.min(3000, Math.max(100, beep.frequencyHz || 880));
   const f2 = beep.secondFrequencyHz > 0 ? Math.min(3000, Math.max(100, beep.secondFrequencyHz)) : f1;
-  const vol = normalizedVol * 0.65;
+  // Drive strongly into master dynamics compressor + soft limiter for loud, clear speaker output
+  const vol = Math.min(2.4, volFactor * 1.65);
   const wave: OscillatorType = beep.waveform || 'sine';
 
   for (let i = 0; i < pulses; i++) {
@@ -100,7 +305,7 @@ export function playBeepDefinition(
   volumePercent: number,
   vibrateEnabled = false,
 ): void {
-  const normalizedVol = Math.min(1, Math.max(0, volumePercent / 100));
+  const volFactor = normalizeVolumeFactor(volumePercent);
 
   if (vibrateEnabled && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
     if (beep.category === 'paid') {
@@ -110,31 +315,14 @@ export function playBeepDefinition(
     }
   }
 
-  if (normalizedVol <= 0.005) return;
+  if (volFactor <= 0.005) return;
 
-  if (beep.audioDataUrl && typeof Audio !== 'undefined') {
-    try {
-      if (activeCustomAudio) {
-        activeCustomAudio.pause();
-        activeCustomAudio.currentTime = 0;
-      }
-      const audio = new Audio(beep.audioDataUrl);
-      audio.volume = normalizedVol;
-      activeCustomAudio = audio;
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => {
-          playSynthesizedBeep(beep, normalizedVol);
-        });
-      }
-      return;
-    } catch {
-      playSynthesizedBeep(beep, normalizedVol);
-      return;
-    }
+  if (beep.audioDataUrl) {
+    void playCustomAudioAmplified(beep.audioDataUrl, volFactor, beep);
+    return;
   }
 
-  playSynthesizedBeep(beep, normalizedVol);
+  playSynthesizedBeep(beep, volFactor);
 }
 
 function sampleWave(type: BeepWaveform, phase: number): number {
@@ -196,10 +384,15 @@ function buildSynthesizedWavBlob(beep: BeepDefinition): Blob {
       if (t >= start && t <= end) {
         const localT = t - start;
         const freq = pIdx % 2 === 1 && f2 !== f1 ? f2 : f1;
-        const attack = Math.min(1, localT / 0.012);
-        const release = Math.min(1, (pulseSec - localT) / 0.02);
+        const attack = Math.min(1, localT / 0.005);
+        const release = Math.min(1, (pulseSec - localT) / 0.015);
         const env = Math.max(0, Math.min(attack, release));
-        val = sampleWave(wave, localT * freq) * env * 0.7;
+        const fundamental = sampleWave(wave, localT * freq);
+        const overtone =
+          (wave === 'sine' || wave === 'triangle') && freq * 2 <= 4400
+            ? sampleWave('triangle', localT * freq * 2) * 0.35
+            : 0;
+        val = Math.tanh((fundamental + overtone) * 1.4) * env * 0.94;
         break;
       }
     }
@@ -218,7 +411,7 @@ export function downloadBeepToDevice(beep: BeepDefinition): void {
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || 'bip-edu';
+      .replace(/^-|-$/g, '') || 'bip-eduka';
 
   if (beep.audioDataUrl) {
     const link = document.createElement('a');
@@ -247,12 +440,14 @@ export function playBeepSignal(
 ): void {
   if (kind === 'unknown') {
     const ctx = getAudioContext();
-    const normalizedVol = Math.min(1, Math.max(0, settings.volume / 100));
+    const volFactor = normalizeVolumeFactor(settings.volume);
     if (settings.vibrateEnabled && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       navigator.vibrate([120, 60, 120]);
     }
-    if (ctx && normalizedVol > 0.005) {
-      playTone(ctx, 240, 0, 0.25, normalizedVol * 0.45, 'triangle');
+    if (ctx && volFactor > 0.005) {
+      const vol = Math.min(2.2, volFactor * 1.5);
+      playTone(ctx, 440, 0, 0.13, vol, 'sawtooth');
+      playTone(ctx, 330, 0.17, 0.18, vol, 'sawtooth');
     }
     return;
   }
@@ -269,13 +464,13 @@ export function playBeepSignal(
 
   // Fallback for legacy sound profile
   const ctx = getAudioContext();
-  const normalizedVol = Math.min(1, Math.max(0, settings.volume / 100));
-  if (!ctx || normalizedVol <= 0.005) return;
+  const volFactor = normalizeVolumeFactor(settings.volume);
+  if (!ctx || volFactor <= 0.005) return;
 
   const profile: SoundProfile = kind === 'paid' ? settings.paidBeep : settings.unpaidBeep;
   const f = profile.frequencyHz;
   const d = Math.max(0.06, profile.durationMs / 1000);
-  const vol = normalizedVol * 0.65;
+  const vol = Math.min(2.4, volFactor * 1.65);
   playTone(ctx, f, 0, d, vol, kind === 'paid' ? 'sine' : 'sawtooth');
 }
 

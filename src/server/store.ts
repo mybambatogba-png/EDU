@@ -313,7 +313,7 @@ function createInitialDatabase(): DatabaseSchema {
         allowPartialTuitionBeepPositive: false,
       },
       sound: {
-        volume: 85,
+        volume: 100,
         vibrateEnabled: true,
         paidBeepId: 'bip-pay-1',
         unpaidBeepId: 'bip-unpaid-1',

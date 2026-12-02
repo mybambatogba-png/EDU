@@ -1,17 +1,20 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   CameraOff,
   CheckCircle2,
   Clock,
   Flashlight,
   ImageUp,
+  Lock,
   QrCode,
   RefreshCw,
   Search,
   Sun,
   Volume2,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {AttendanceLog, PublicBootstrapData, PublicStudentCard, ScanResponse} from '../types';
@@ -28,9 +31,14 @@ import {StudentAvatar} from './StudentAvatar';
 interface ScannerViewProps {
   data: PublicBootstrapData;
   onScanRecorded: (log?: AttendanceLog) => void;
+  onLockScanner?: () => void;
 }
 
-export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) => {
+export const ScannerView: React.FC<ScannerViewProps> = ({
+  data,
+  onScanRecorded,
+  onLockScanner,
+}) => {
   const {settings, period, recentLogs, demoCards} = data;
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -50,8 +58,39 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
   const [fillLight, setFillLight] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
+  const [spotlightScan, setSpotlightScan] = useState<{id: number; result: ScanResponse} | null>(
+    null,
+  );
+  const spotlightTimerRef = useRef<number | null>(null);
   const [scanLoading, setScanLoading] = useState(false);
   const [qrThumbnails, setQrThumbnails] = useState<Record<string, string>>({});
+
+  const dismissSpotlight = useCallback(() => {
+    if (spotlightTimerRef.current !== null) {
+      window.clearTimeout(spotlightTimerRef.current);
+      spotlightTimerRef.current = null;
+    }
+    setSpotlightScan(null);
+  }, []);
+
+  const showSpotlight = useCallback((result: ScanResponse) => {
+    if (spotlightTimerRef.current !== null) {
+      window.clearTimeout(spotlightTimerRef.current);
+    }
+    setSpotlightScan({id: Date.now(), result});
+    spotlightTimerRef.current = window.setTimeout(() => {
+      setSpotlightScan(null);
+      spotlightTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (spotlightTimerRef.current !== null) {
+        window.clearTimeout(spotlightTimerRef.current);
+      }
+    };
+  }, []);
 
   // Warm up native hardware BarcodeDetector on mount
   useEffect(() => {
@@ -131,6 +170,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
               signal: controller.signal,
             });
             clearTimeout(timer);
+            if (res.status >= 500) {
+              throw new Error('server_unreachable');
+            }
             payload = (await res.json()) as ScanResponse;
           } catch {
             // Network down or timeout -> seamless offline local scan + sync queue
@@ -139,6 +181,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
         }
 
         setScanResult(payload);
+        showSpotlight(payload);
 
         if (payload.found && payload.beepType) {
           playBeepSignal(payload.beepType, payload.sound || settings.sound);
@@ -153,7 +196,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
         }, 160);
       }
     },
-    [onScanRecorded, settings.sound],
+    [onScanRecorded, settings.sound, showSpotlight],
   );
 
   const scanFrameLoop = useCallback(() => {
@@ -171,7 +214,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
           if (!decodedValue) return;
           const stamp = Date.now();
           const isSameRecent =
-            decodedValue === lastScanRef.current.code && stamp - lastScanRef.current.time < 2200;
+            decodedValue === lastScanRef.current.code && stamp - lastScanRef.current.time < 3500;
           if (!isSameRecent && !scanningBusyRef.current) {
             lastScanRef.current = {code: decodedValue, time: stamp};
             void submitScanPayload(decodedValue, 'qr_front_camera');
@@ -330,15 +373,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
     setManualCode('');
   };
 
-  const formatTime = (iso: string) => {
+  const formatDateTime = (iso?: string, fallbackLabel?: string) => {
+    if (fallbackLabel) return fallbackLabel;
+    if (!iso) return '--/--/---- à --:--:--';
     try {
-      return new Date(iso).toLocaleTimeString('fr-FR', {
+      const dt = new Date(iso);
+      return `${dt.toLocaleDateString('fr-FR')} à ${dt.toLocaleTimeString('fr-FR', {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
-      });
+      })}`;
     } catch {
-      return '--:--';
+      return '--/--/---- à --:--:--';
     }
   };
 
@@ -398,6 +444,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
                 {cameraActive ? <CameraOff className="w-3.5 h-3.5" /> : <Camera className="w-3.5 h-3.5" />}
                 <span>{cameraActive ? 'Pause' : 'Activer'}</span>
               </button>
+              {onLockScanner && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    onLockScanner();
+                  }}
+                  title="Verrouiller et fermer le scanner"
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Verrouiller</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -529,11 +589,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
         <section className="lg:col-span-6 space-y-6">
           {/* Student Scan Result Card */}
           <div className="rounded-3xl border border-slate-200 bg-white p-6">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h2 className="text-base font-bold text-slate-900">Fiche Élève Scannée</h2>
-              {scanResult?.log && (
-                <span className="text-xs font-mono text-slate-500 tabular-nums">
-                  Enregistré à {formatTime(scanResult.log.timestamp)}
+              {(scanResult?.log || scanResult?.scannedAt) && (
+                <span className="text-xs font-mono font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg tabular-nums inline-flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#0E6B3D]" />
+                  <span>
+                    Enregistré le{' '}
+                    {formatDateTime(
+                      scanResult.log?.timestamp || scanResult.scannedAt,
+                      scanResult.log?.scannedAtLabel || scanResult.scannedAtLabel,
+                    )}
+                  </span>
                 </span>
               )}
             </div>
@@ -560,6 +627,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
                     {scanResult.periodBlocked ? 'Accès bloqué' : 'NON ENREGISTRE'}
                   </p>
                   <p className="text-xs font-medium text-red-800 mt-1">{scanResult.message}</p>
+                  {(scanResult.scannedAt || scanResult.scannedAtLabel) && (
+                    <p className="text-[11px] font-mono text-red-700 mt-1.5 tabular-nums">
+                      Scanné le {formatDateTime(scanResult.scannedAt, scanResult.scannedAtLabel)}
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -681,9 +753,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
                       >
                         {log.beepType === 'paid' ? 'Scolarité OK' : 'Impayé / Alerte'}
                       </p>
-                      <p className="text-[11px] font-mono text-slate-400 tabular-nums inline-flex items-center gap-1">
+                      <p className="text-[11px] font-mono text-slate-500 tabular-nums inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" />
-                        {formatTime(log.timestamp)}
+                        {formatDateTime(log.timestamp, log.scannedAtLabel)}
                       </p>
                     </div>
                   </li>
@@ -758,6 +830,264 @@ export const ScannerView: React.FC<ScannerViewProps> = ({data, onScanRecorded}) 
           ))}
         </div>
       </section>
+
+      {/* Fullscreen Large Scan Result Spotlight (auto-closes after 4.5s) */}
+      {spotlightScan && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Résultat du scan élève"
+          onClick={dismissSpotlight}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 sm:p-6"
+        >
+          <div
+            key={spotlightScan.id}
+            onClick={(e) => e.stopPropagation()}
+            className={`relative w-full max-w-2xl rounded-3xl bg-white shadow-2xl overflow-hidden border-4 ${
+              !spotlightScan.result.found
+                ? 'border-red-500'
+                : spotlightScan.result.beepType === 'paid'
+                  ? 'border-emerald-500'
+                  : spotlightScan.result.student?.scolariteStatut === 'partiel'
+                    ? 'border-orange-500'
+                    : 'border-red-500'
+            }`}
+          >
+            {spotlightScan.result.found && spotlightScan.result.student ? (
+              (() => {
+                const st = spotlightScan.result.student;
+                const isPaidBeep = spotlightScan.result.beepType === 'paid';
+                const isPartial = st.scolariteStatut === 'partiel';
+                const remaining = Math.max(0, st.montantTotal - st.montantPaye);
+
+                const headerBg = isPaidBeep
+                  ? 'bg-[#0E6B3D] text-white'
+                  : isPartial
+                    ? 'bg-orange-600 text-white'
+                    : 'bg-red-600 text-white';
+
+                const symbolTitle = isPaidBeep
+                  ? isPartial
+                    ? 'PAIEMENT PARTIEL VALIDÉ'
+                    : 'SCOLARITÉ PAYÉE'
+                  : isPartial
+                    ? 'NON-PAIEMENT COMPLET'
+                    : 'NON-PAIEMENT — IMPAYÉ';
+
+                const symbolSubtitle = isPaidBeep
+                  ? 'Accès autorisé · Présence enregistrée'
+                  : 'Accès signalé · Scolarité à régulariser';
+
+                return (
+                  <>
+                    {/* Big Status Banner with Prominent Payment / Non-Payment Symbol */}
+                    <div className={`px-6 py-5 flex items-center justify-between gap-4 ${headerBg}`}>
+                      <div className="flex items-center gap-4 min-w-0">
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
+                          {isPaidBeep ? (
+                            <CheckCircle2 className="w-10 h-10 sm:w-11 sm:h-11 text-white" />
+                          ) : isPartial ? (
+                            <AlertTriangle className="w-10 h-10 sm:w-11 sm:h-11 text-white" />
+                          ) : (
+                            <XCircle className="w-10 h-10 sm:w-11 sm:h-11 text-white" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xl sm:text-2xl font-display font-extrabold tracking-wide uppercase leading-tight">
+                            {symbolTitle}
+                          </p>
+                          <p className="text-xs sm:text-sm text-white/90 font-medium mt-0.5">
+                            {symbolSubtitle}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={dismissSpotlight}
+                        aria-label="Fermer l’aperçu"
+                        className="min-w-[42px] min-h-[42px] rounded-xl bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <X className="w-5 h-5" />
+                      </button>
+                    </div>
+
+                    {/* Large Student Portrait + Details */}
+                    <div className="p-6 sm:p-8 space-y-6">
+                      <div className="flex flex-col sm:flex-row items-center sm:items-start gap-6 text-center sm:text-left">
+                        {/* Photo + Corner Payment Symbol Stamp */}
+                        <div className="relative shrink-0">
+                          <StudentAvatar
+                            src={st.photoUrl}
+                            name={`${st.prenom} ${st.nom}`}
+                            size="2xl"
+                            className={`rounded-3xl ring-4 shadow-lg ${
+                              isPaidBeep
+                                ? 'ring-emerald-500'
+                                : isPartial
+                                  ? 'ring-orange-500'
+                                  : 'ring-red-500'
+                            }`}
+                          />
+                          <div
+                            className={`absolute -bottom-3 -right-3 w-12 h-12 rounded-2xl flex items-center justify-center shadow-lg border-4 border-white ${
+                              isPaidBeep
+                                ? 'bg-[#0E6B3D] text-white'
+                                : isPartial
+                                  ? 'bg-orange-600 text-white'
+                                  : 'bg-red-600 text-white'
+                            }`}
+                            aria-hidden="true"
+                          >
+                            {isPaidBeep ? (
+                              <CheckCircle2 className="w-7 h-7" />
+                            ) : isPartial ? (
+                              <AlertTriangle className="w-7 h-7" />
+                            ) : (
+                              <XCircle className="w-7 h-7" />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex-1 min-w-0 space-y-2">
+                          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                            <span className="px-3 py-1 rounded-lg bg-orange-50 border border-orange-200 text-orange-700 text-xs sm:text-sm font-mono font-bold tabular-nums">
+                              {st.matricule}
+                            </span>
+                            <span className="px-3 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs sm:text-sm font-bold">
+                              {st.classe}
+                            </span>
+                          </div>
+
+                          <h3 className="text-2xl sm:text-4xl font-display font-extrabold text-slate-900 leading-tight break-words">
+                            {st.prenom} {st.nom}
+                          </h3>
+
+                          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-4 gap-y-1 text-xs sm:text-sm text-slate-600 pt-1">
+                            {st.dateNaissance && <span>Né(e) le {st.dateNaissance}</span>}
+                            {st.telephoneParent && (
+                              <span className="tabular-nums font-medium">
+                                Tél. parent : {st.telephoneParent}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="pt-1 flex justify-center sm:justify-start">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-lg tabular-nums">
+                              <Clock className="w-3.5 h-3.5 text-[#0E6B3D]" />
+                              <span>
+                                Scanné le{' '}
+                                {formatDateTime(
+                                  spotlightScan.result.log?.timestamp || spotlightScan.result.scannedAt,
+                                  spotlightScan.result.log?.scannedAtLabel ||
+                                    spotlightScan.result.scannedAtLabel,
+                                )}
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Tuition Breakdown */}
+                      <div className="grid grid-cols-3 gap-3 rounded-2xl bg-slate-50 border border-slate-200 p-4 text-center sm:text-left">
+                        <div>
+                          <p className="text-[11px] sm:text-xs font-medium text-slate-500">
+                            Montant payé
+                          </p>
+                          <p className="text-sm sm:text-lg font-extrabold text-[#0E6B3D] font-mono tabular-nums mt-0.5">
+                            {st.montantPaye.toLocaleString('fr-FR')} {settings.currency}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] sm:text-xs font-medium text-slate-500">
+                            Total scolarité
+                          </p>
+                          <p className="text-sm sm:text-lg font-extrabold text-slate-900 font-mono tabular-nums mt-0.5">
+                            {st.montantTotal.toLocaleString('fr-FR')} {settings.currency}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] sm:text-xs font-medium text-slate-500">
+                            Reste à payer
+                          </p>
+                          <p
+                            className={`text-sm sm:text-lg font-extrabold font-mono tabular-nums mt-0.5 ${
+                              remaining > 0 ? 'text-red-600' : 'text-[#0E6B3D]'
+                            }`}
+                          >
+                            {remaining.toLocaleString('fr-FR')} {settings.currency}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Smooth 4.5s auto-dismiss progress bar */}
+                    <div className="h-1.5 w-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full w-full animate-scan-countdown ${
+                          isPaidBeep
+                            ? 'bg-[#0E6B3D]'
+                            : isPartial
+                              ? 'bg-orange-600'
+                              : 'bg-red-600'
+                        }`}
+                      />
+                    </div>
+                  </>
+                );
+              })()
+            ) : (
+              <>
+                <div className="bg-red-600 text-white px-6 py-5 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
+                      <XCircle className="w-10 h-10 sm:w-11 sm:h-11 text-white" />
+                    </div>
+                    <div>
+                      <p className="text-xl sm:text-2xl font-display font-extrabold tracking-wide uppercase">
+                        {spotlightScan.result.periodBlocked ? 'ACCÈS BLOQUÉ' : 'NON ENREGISTRE'}
+                      </p>
+                      <p className="text-xs sm:text-sm text-red-50 font-medium mt-0.5">
+                        Carte ou matricule absent de la base de données
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={dismissSpotlight}
+                    aria-label="Fermer l’aperçu"
+                    className="min-w-[42px] min-h-[42px] rounded-xl bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-6 sm:p-8 text-center space-y-3">
+                  <p className="text-base sm:text-lg font-bold text-slate-900">
+                    {spotlightScan.result.message}
+                  </p>
+                  {(spotlightScan.result.scannedAt || spotlightScan.result.scannedAtLabel) && (
+                    <p className="text-xs font-mono text-red-700 tabular-nums inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-3 py-1 rounded-lg">
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>
+                        Scanné le{' '}
+                        {formatDateTime(
+                          spotlightScan.result.scannedAt,
+                          spotlightScan.result.scannedAtLabel,
+                        )}
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="h-1.5 w-full bg-slate-100 overflow-hidden">
+                  <div className="h-full w-full bg-red-600 animate-scan-countdown" />
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

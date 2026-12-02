@@ -3,6 +3,7 @@ import {generateHighContrastQr} from '../utils/qrEngine';
 import {
   CalendarCheck,
   CheckCircle2,
+  Clock,
   CreditCard,
   Download,
   FileSpreadsheet,
@@ -18,16 +19,29 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import type {AppSettings, AttendanceLog, AttendanceStatus, Student, TuitionStatus} from '../types';
+import type {
+  AppSettings,
+  AttendanceLog,
+  AttendanceStatus,
+  Student,
+  StudentScanRecord,
+  TuitionStatus,
+} from '../types';
 import {downloadExcelTemplate, parseExcelStudentsFile, type ParsedExcelRow} from '../utils/excelImport';
 import {
+  applyPurgeToLocalCache,
+  loadOfflineLogs,
   loadOfflineStudents,
   offlineBuildAttendanceForDate,
+  offlineCountScansForPurge,
   offlineDeleteStudent,
   offlineImportExcelStudents,
   offlineMarkAttendance,
+  offlinePurgeScans,
   offlineSaveStudent,
   saveOfflineStudents,
+  type ScanPurgeParams,
+  type ScanPurgeScope,
 } from '../utils/offlineStore';
 import {exportAccessCardsPdf, exportStudentsPdf} from '../utils/pdfExport';
 import {StudentAvatar} from './StudentAvatar';
@@ -94,6 +108,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'students' | 'attendance'>('students');
   const [students, setStudents] = useState<Student[]>([]);
+  const [scanRecords, setScanRecords] = useState<StudentScanRecord[]>([]);
+  const [historyStudent, setHistoryStudent] = useState<Student | null>(null);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
 
@@ -123,6 +139,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLog[]>([]);
   const [loadingAttendance, setLoadingAttendance] = useState(false);
 
+  // Purge Scans by Period Modal
+  const [purgeOpen, setPurgeOpen] = useState(false);
+  const [purgeScope, setPurgeScope] = useState<ScanPurgeScope>('day');
+  const [purgeDay, setPurgeDay] = useState(() => new Date().toISOString().slice(0, 10));
+  const [purgeMonth, setPurgeMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [purgeYear, setPurgeYear] = useState(() => String(new Date().getFullYear()));
+  const [purgeStart, setPurgeStart] = useState(() => new Date().toISOString().slice(0, 10));
+  const [purgeEnd, setPurgeEnd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [purgeCount, setPurgeCount] = useState<number | null>(null);
+  const [countingPurge, setCountingPurge] = useState(false);
+  const [purgeConfirmStep, setPurgeConfirmStep] = useState(false);
+  const [purgingScans, setPurgingScans] = useState(false);
+  const [purgeError, setPurgeError] = useState('');
+
   const authHeaders = useMemo(
     () => ({
       'Content-Type': 'application/json',
@@ -135,23 +165,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setLoading(true);
     try {
       if (!navigator.onLine) {
-        const cached = await loadOfflineStudents();
+        const [cached, cachedLogs] = await Promise.all([loadOfflineStudents(), loadOfflineLogs()]);
         setStudents(cached);
+        setScanRecords(cachedLogs);
         return;
       }
       const res = await fetch('/api/admin/students', {headers: {Authorization: `Bearer ${token}`}});
+      if (res.status >= 500) throw new Error('server_unreachable');
       const data = await res.json();
       if (res.ok) {
         const list = data.students || [];
         setStudents(list);
+        setScanRecords(Array.isArray(data.scanRecords) ? data.scanRecords : []);
         void saveOfflineStudents(list);
       } else {
         setBanner({type: 'err', text: data.error || 'Erreur chargement base élèves.'});
       }
     } catch {
-      const cached = await loadOfflineStudents();
+      const [cached, cachedLogs] = await Promise.all([loadOfflineStudents(), loadOfflineLogs()]);
       if (cached.length > 0) {
         setStudents(cached);
+        setScanRecords(cachedLogs);
       } else {
         setBanner({type: 'err', text: 'Mode hors-ligne actif — aucune fiche élève en cache local.'});
       }
@@ -173,6 +207,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const res = await fetch(`/api/admin/attendance?date=${encodeURIComponent(dateStr)}`, {
           headers: {Authorization: `Bearer ${token}`},
         });
+        if (res.status >= 500) throw new Error('server_unreachable');
         const data = await res.json();
         if (res.ok) {
           setAttendanceSnapshot(data.snapshot || []);
@@ -216,6 +251,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
     return Array.from(set).sort();
   }, [students]);
+
+  const scansByStudent = useMemo(() => {
+    const map = new Map<string, StudentScanRecord[]>();
+    for (const rec of scanRecords) {
+      const list = map.get(rec.studentId);
+      if (list) list.push(rec);
+      else map.set(rec.studentId, [rec]);
+    }
+    return map;
+  }, [scanRecords]);
+
+  const formatScanRecordDateTime = useCallback((rec: StudentScanRecord): string => {
+    if (rec.scannedAtLabel) return rec.scannedAtLabel;
+    const dt = new Date(rec.timestamp);
+    if (Number.isNaN(dt.getTime())) return rec.date;
+    return `${dt.toLocaleDateString('fr-FR')} à ${dt.toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })}`;
+  }, []);
+
+  const lastScanLabelByStudent = useMemo(() => {
+    const labels: Record<string, string> = {};
+    for (const [studentId, list] of scansByStudent.entries()) {
+      if (list[0]) {
+        labels[studentId] = formatScanRecordDateTime(list[0]);
+      }
+    }
+    return labels;
+  }, [scansByStudent, formatScanRecordDateTime]);
 
   const filteredStudents = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -308,6 +374,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         headers: authHeaders,
         body: JSON.stringify(payload),
       });
+      if (res.status >= 500) throw new Error('server_unreachable');
       const data = await res.json();
       if (!res.ok) {
         setBanner({type: 'err', text: data.error || 'Échec de l’enregistrement.'});
@@ -350,6 +417,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         method: 'DELETE',
         headers: {Authorization: `Bearer ${token}`},
       });
+      if (res.status >= 500) throw new Error('server_unreachable');
       if (!res.ok) {
         const data = await res.json();
         setBanner({type: 'err', text: data.error || 'Suppression impossible.'});
@@ -411,6 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         headers: authHeaders,
         body: JSON.stringify({rows: excelRows}),
       });
+      if (res.status >= 500) throw new Error('server_unreachable');
       const data = await res.json();
       if (!res.ok) {
         setBanner({type: 'err', text: data.error || 'Échec de l’importation Excel.'});
@@ -443,6 +512,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         headers: authHeaders,
         body: JSON.stringify({studentId, status, date: attendanceDate}),
       });
+      if (res.status >= 500) throw new Error('server_unreachable');
       if (res.ok) {
         await fetchAttendance(attendanceDate);
         onDataChanged();
@@ -465,6 +535,115 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return {present, absent, justifie};
   }, [attendanceSnapshot]);
+
+  const currentPurgeParams = useMemo<ScanPurgeParams>(() => {
+    if (purgeScope === 'day') return {scope: 'day', value: purgeDay};
+    if (purgeScope === 'month') return {scope: 'month', value: purgeMonth};
+    if (purgeScope === 'year') return {scope: 'year', value: purgeYear.trim()};
+    return {scope: 'range', startDate: purgeStart, endDate: purgeEnd};
+  }, [purgeScope, purgeDay, purgeMonth, purgeYear, purgeStart, purgeEnd]);
+
+  useEffect(() => {
+    if (!purgeOpen) return;
+    setPurgeConfirmStep(false);
+    setPurgeError('');
+
+    const isValid =
+      (currentPurgeParams.scope === 'day' && /^\d{4}-\d{2}-\d{2}$/.test(currentPurgeParams.value || '')) ||
+      (currentPurgeParams.scope === 'month' && /^\d{4}-\d{2}$/.test(currentPurgeParams.value || '')) ||
+      (currentPurgeParams.scope === 'year' && /^\d{4}$/.test(currentPurgeParams.value || '')) ||
+      (currentPurgeParams.scope === 'range' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(currentPurgeParams.startDate || '') &&
+        /^\d{4}-\d{2}-\d{2}$/.test(currentPurgeParams.endDate || '') &&
+        (currentPurgeParams.startDate || '') <= (currentPurgeParams.endDate || ''));
+
+    if (!isValid) {
+      setPurgeCount(null);
+      return;
+    }
+
+    let cancelled = false;
+    setCountingPurge(true);
+    const loadCount = async () => {
+      try {
+        if (!navigator.onLine) {
+          const c = await offlineCountScansForPurge(currentPurgeParams);
+          if (!cancelled) setPurgeCount(c);
+          return;
+        }
+        const qs = new URLSearchParams({scope: currentPurgeParams.scope});
+        if (currentPurgeParams.value) qs.set('value', currentPurgeParams.value);
+        if (currentPurgeParams.startDate) qs.set('startDate', currentPurgeParams.startDate);
+        if (currentPurgeParams.endDate) qs.set('endDate', currentPurgeParams.endDate);
+        const res = await fetch(`/api/admin/scans/count?${qs.toString()}`, {
+          headers: {Authorization: `Bearer ${token}`},
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {count: number};
+          if (!cancelled) setPurgeCount(data.count);
+        } else if (!cancelled) {
+          setPurgeCount(null);
+        }
+      } catch {
+        const c = await offlineCountScansForPurge(currentPurgeParams);
+        if (!cancelled) setPurgeCount(c);
+      } finally {
+        if (!cancelled) setCountingPurge(false);
+      }
+    };
+    void loadCount();
+    return () => {
+      cancelled = true;
+    };
+  }, [purgeOpen, currentPurgeParams, token]);
+
+  const handleConfirmPurgeScans = async () => {
+    setPurgingScans(true);
+    setPurgeError('');
+
+    const runOfflinePurge = async () => {
+      const {deletedCount} = await offlinePurgeScans(currentPurgeParams);
+      setPurgeOpen(false);
+      setPurgeConfirmStep(false);
+      await Promise.all([fetchStudents(), fetchAttendance(attendanceDate)]);
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${deletedCount} scan(s) supprimé(s) hors-ligne (synchronisation auto dès retour réseau).`,
+      });
+    };
+
+    try {
+      if (!navigator.onLine) {
+        await runOfflinePurge();
+        return;
+      }
+      const res = await fetch('/api/admin/scans/purge', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(currentPurgeParams),
+      });
+      if (res.status >= 500) throw new Error('server_unreachable');
+      const data = await res.json();
+      if (!res.ok) {
+        setPurgeError(data.error || 'Impossible de supprimer les scans pour cette période.');
+        return;
+      }
+      await applyPurgeToLocalCache(currentPurgeParams);
+      setPurgeOpen(false);
+      setPurgeConfirmStep(false);
+      await Promise.all([fetchStudents(), fetchAttendance(attendanceDate)]);
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${data.deletedCount} scan(s) supprimé(s) pour ${data.label}.`,
+      });
+    } catch {
+      await runOfflinePurge();
+    } finally {
+      setPurgingScans(false);
+    }
+  };
 
   return (
     <div className="space-y-6 pb-10">
@@ -503,6 +682,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               Présences & Absences
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setPurgeDay(attendanceDate);
+              setPurgeMonth(attendanceDate.slice(0, 7));
+              setPurgeYear(attendanceDate.slice(0, 4));
+              setPurgeStart(attendanceDate);
+              setPurgeEnd(attendanceDate);
+              setPurgeOpen(true);
+            }}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 bg-red-50/70 hover:bg-red-100 text-xs font-semibold text-red-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Purger scans</span>
+          </button>
 
           <button
             type="button"
@@ -553,7 +748,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {/* Reusable PDF Download Button */}
               <button
                 type="button"
-                onClick={() => exportStudentsPdf(filteredStudents, settings)}
+                onClick={() => exportStudentsPdf(filteredStudents, settings, lastScanLabelByStudent)}
                 className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0E6B3D] hover:bg-emerald-900 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <FileText className="w-4 h-4" />
@@ -657,11 +852,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3.5 px-4">Classe</th>
                       <th className="py-3.5 px-4 text-right">Payé / Total</th>
                       <th className="py-3.5 px-4">Scolarité</th>
+                      <th className="py-3.5 px-4">Date &amp; Heure Scan</th>
                       <th className="py-3.5 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {filteredStudents.map((s) => (
+                    {filteredStudents.map((s) => {
+                      const studentScans = scansByStudent.get(s.id) || [];
+                      const latestScan = studentScans[0];
+                      return (
                       <tr key={s.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3.5 px-4">
                           <div className="flex items-center gap-3">
@@ -707,6 +906,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </span>
                           )}
                         </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          {latestScan ? (
+                            <button
+                              type="button"
+                              onClick={() => setHistoryStudent(s)}
+                              className="text-left group cursor-pointer"
+                              title="Voir l'historique complet des scans"
+                            >
+                              <p className="text-xs font-mono font-semibold text-slate-800 group-hover:text-orange-600 tabular-nums inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-[#0E6B3D] shrink-0" />
+                                <span>{formatScanRecordDateTime(latestScan)}</span>
+                              </p>
+                              <p className="text-[11px] text-slate-500 group-hover:text-orange-600">
+                                {studentScans.length} scan{studentScans.length > 1 ? 's' : ''} · Voir tout
+                              </p>
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-400">Aucun scan</span>
+                          )}
+                        </td>
                         <td className="py-3.5 px-4">
                           <div className="flex items-center justify-end gap-1.5">
                             <button
@@ -739,7 +958,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -767,6 +987,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className="text-[#0E6B3D]">Présents : {attendanceSummary.present}</span>
               <span className="text-red-700">Absents : {attendanceSummary.absent}</span>
               <span className="text-orange-600">Justifiés : {attendanceSummary.justifie}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPurgeDay(attendanceDate);
+                  setPurgeMonth(attendanceDate.slice(0, 7));
+                  setPurgeYear(attendanceDate.slice(0, 4));
+                  setPurgeStart(attendanceDate);
+                  setPurgeEnd(attendanceDate);
+                  setPurgeOpen(true);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-700 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Supprimer des scans (période)</span>
+              </button>
             </div>
           </div>
 
@@ -804,12 +1039,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         </td>
                         <td className="py-3.5 px-4 text-slate-700">{student.classe}</td>
-                        <td className="py-3.5 px-4 font-mono text-xs text-slate-500 tabular-nums">
+                        <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                           {latestLog
-                            ? new Date(latestLog.timestamp).toLocaleTimeString('fr-FR', {
+                            ? latestLog.scannedAtLabel ||
+                              `${new Date(latestLog.timestamp).toLocaleDateString('fr-FR')} à ${new Date(
+                                latestLog.timestamp,
+                              ).toLocaleTimeString('fr-FR', {
                                 hour: '2-digit',
                                 minute: '2-digit',
-                              })
+                                second: '2-digit',
+                              })}`
                             : 'Non scanné'}
                         </td>
                         <td className="py-3.5 px-4">
@@ -886,9 +1125,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <span className="font-semibold text-slate-800">
                       {l.nomComplet} ({l.matricule}) — {l.classe}
                     </span>
-                    <span className="font-mono text-slate-500 tabular-nums">
-                      {new Date(l.timestamp).toLocaleTimeString('fr-FR')} ·{' '}
-                      {l.source === 'manual_admin' ? 'Appel Admin' : 'Scan QR'}
+                    <span className="font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                      {l.scannedAtLabel ||
+                        `${new Date(l.timestamp).toLocaleDateString('fr-FR')} à ${new Date(
+                          l.timestamp,
+                        ).toLocaleTimeString('fr-FR')}`}{' '}
+                      · {l.source === 'manual_admin' ? 'Appel Admin' : 'Scan QR'}
                     </span>
                   </li>
                 ))}
@@ -1160,6 +1402,268 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <Download className="w-4 h-4" />
                   <span>Télécharger le QR (PNG)</span>
                 </a>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Purge Scans by Period Modal */}
+      {purgeOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden my-auto">
+            <div className="px-6 py-4 bg-orange-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="w-5 h-5" />
+                <div>
+                  <h2 className="text-base font-bold leading-tight">Supprimer les scans par période</h2>
+                  <p className="text-xs text-white/85">Nettoyage ciblé du journal des scans</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPurgeOpen(false)}
+                className="p-2 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              <div>
+                <p className="text-xs font-semibold text-slate-700 mb-2">Granularité de la période :</p>
+                <div className="grid grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                  {(
+                    [
+                      {id: 'day', label: 'Jour'},
+                      {id: 'month', label: 'Mois'},
+                      {id: 'year', label: 'Année'},
+                      {id: 'range', label: 'Plage'},
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setPurgeScope(item.id)}
+                      className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        purgeScope === item.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {purgeScope === 'day' && (
+                <div>
+                  <label htmlFor="purge-day" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Sélectionner le jour à supprimer
+                  </label>
+                  <input
+                    id="purge-day"
+                    type="date"
+                    value={purgeDay}
+                    onChange={(e) => setPurgeDay(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              {purgeScope === 'month' && (
+                <div>
+                  <label htmlFor="purge-month" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Sélectionner le mois (AAAA-MM)
+                  </label>
+                  <input
+                    id="purge-month"
+                    type="month"
+                    value={purgeMonth}
+                    onChange={(e) => setPurgeMonth(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              {purgeScope === 'year' && (
+                <div>
+                  <label htmlFor="purge-year" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Saisir l’année (ex : {new Date().getFullYear()})
+                  </label>
+                  <input
+                    id="purge-year"
+                    type="number"
+                    min={2020}
+                    max={2100}
+                    value={purgeYear}
+                    onChange={(e) => setPurgeYear(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              {purgeScope === 'range' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="purge-start" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Du
+                    </label>
+                    <input
+                      id="purge-start"
+                      type="date"
+                      value={purgeStart}
+                      onChange={(e) => setPurgeStart(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="purge-end" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Au
+                    </label>
+                    <input
+                      id="purge-end"
+                      type="date"
+                      value={purgeEnd}
+                      onChange={(e) => setPurgeEnd(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs">
+                {countingPurge ? (
+                  <p className="text-slate-600 font-medium">Comptage des scans sur cette période...</p>
+                ) : purgeCount === null ? (
+                  <p className="text-orange-700 font-medium">
+                    Vérifiez la période sélectionnée pour afficher le nombre de scans.
+                  </p>
+                ) : purgeCount === 0 ? (
+                  <p className="text-slate-600 font-medium">
+                    Aucun scan ou pointage enregistré sur cette période.
+                  </p>
+                ) : (
+                  <p className="text-red-800 font-bold">
+                    {purgeCount} scan{purgeCount > 1 ? 's' : ''} / pointage{purgeCount > 1 ? 's' : ''} trouvé
+                    {purgeCount > 1 ? 's' : ''} et prêt{purgeCount > 1 ? 's' : ''} à être supprimé
+                    {purgeCount > 1 ? 's' : ''}.
+                  </p>
+                )}
+              </div>
+
+              {purgeError && (
+                <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                  {purgeError}
+                </p>
+              )}
+
+              {purgeConfirmStep && (purgeCount ?? 0) > 0 && (
+                <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 text-xs text-red-900 font-semibold">
+                  Action irréversible : confirmez-vous la suppression définitive de ces {purgeCount} scan
+                  {(purgeCount ?? 0) > 1 ? 's' : ''} ?
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPurgeOpen(false);
+                    setPurgeConfirmStep(false);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Annuler
+                </button>
+                {!purgeConfirmStep ? (
+                  <button
+                    type="button"
+                    disabled={countingPurge || !purgeCount}
+                    onClick={() => setPurgeConfirmStep(true)}
+                    className="flex-1 min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-45"
+                  >
+                    Supprimer ({purgeCount ?? 0})
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={purgingScans}
+                    onClick={() => void handleConfirmPurgeScans()}
+                    className="flex-1 min-h-[44px] rounded-xl bg-red-700 hover:bg-red-800 text-white text-sm font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {purgingScans ? 'Suppression...' : 'Confirmer la suppression'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Student Scan History Modal */}
+      {historyStudent && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden my-auto">
+            <div className="px-6 py-4 bg-[#0E6B3D] text-white flex items-center justify-between">
+              <div className="flex items-center gap-3 min-w-0">
+                <StudentAvatar
+                  src={historyStudent.photoUrl}
+                  name={`${historyStudent.prenom} ${historyStudent.nom}`}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold truncate">
+                    Historique des scans — {historyStudent.prenom} {historyStudent.nom}
+                  </h2>
+                  <p className="text-xs text-emerald-100 font-mono">
+                    {historyStudent.matricule} · {historyStudent.classe}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryStudent(null)}
+                className="p-2 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 max-h-[65vh] overflow-y-auto">
+              {(scansByStudent.get(historyStudent.id) || []).length === 0 ? (
+                <p className="text-sm text-slate-500 text-center py-6">
+                  Aucun scan enregistré pour cet élève.
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {(scansByStudent.get(historyStudent.id) || []).map((rec) => (
+                    <li key={rec.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2 font-mono font-semibold text-slate-800 tabular-nums">
+                        <Clock className="w-3.5 h-3.5 text-[#0E6B3D] shrink-0" />
+                        <span>{formatScanRecordDateTime(rec)}</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-bold ${
+                            rec.beepType === 'paid' ? 'text-[#0E6B3D]' : 'text-orange-600'
+                          }`}
+                        >
+                          {rec.beepType === 'paid' ? 'Scolarité OK' : 'Alerte / Impayé'}
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span className="text-slate-500">
+                          {rec.source === 'manual_admin'
+                            ? 'Appel Admin'
+                            : rec.source === 'qr_image'
+                              ? 'Image QR'
+                              : 'Caméra QR'}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           </div>

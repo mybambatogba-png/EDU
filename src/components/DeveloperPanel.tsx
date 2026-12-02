@@ -24,7 +24,7 @@ import {
   unlockAudioContext,
   WAVEFORM_LABELS,
 } from '../utils/audioEngine';
-import {offlineSaveDevSettings} from '../utils/offlineStore';
+import {offlineSaveDevSettings, saveAdminOfflineVerifier} from '../utils/offlineStore';
 
 const MAX_BEEPS = 10;
 
@@ -278,8 +278,12 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
         setPassMsg(data.error || 'Impossible de modifier ce code.');
         return;
       }
-      if (role === 'admin') setNewAdminPass('');
-      else setNewDevPass('');
+      if (role === 'admin') {
+        void saveAdminOfflineVerifier(value.trim());
+        setNewAdminPass('');
+      } else {
+        setNewDevPass('');
+      }
       setPassMsg(
         role === 'admin'
           ? 'Mot de passe administrateur mis à jour.'
@@ -525,12 +529,15 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
             <div>
               <div className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1.5">
                 <span>Volume principal des bips</span>
-                <span className="font-mono text-orange-600 tabular-nums">{form.sound.volume}%</span>
+                <span className="font-mono text-orange-600 tabular-nums">
+                  {form.sound.volume}%
+                  {form.sound.volume > 100 ? ' (Amplifié)' : ''}
+                </span>
               </div>
               <input
                 type="range"
                 min={0}
-                max={100}
+                max={150}
                 value={form.sound.volume}
                 onChange={(e) =>
                   setForm((p) => ({
@@ -540,6 +547,9 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
                 }
                 className="w-full accent-orange-600 cursor-pointer"
               />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Compression acoustique active · 101–150% pour environnement bruyant.
+              </p>
             </div>
 
             <div className="pt-2 md:pt-5">

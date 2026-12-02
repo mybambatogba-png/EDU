@@ -37,7 +37,7 @@ export interface SoundProfile {
 }
 
 export interface SoundSettings {
-  volume: number; // 0 to 100
+  volume: number; // 0 to 150
   vibrateEnabled: boolean;
   paidBeepId: string;
   unpaidBeepId: string;
@@ -93,10 +93,23 @@ export interface AttendanceLog {
   photoUrl: string;
   date: string; // YYYY-MM-DD
   timestamp: string; // ISO string
+  scannedAtLabel?: string; // DD/MM/YYYY à HH:MM:SS
   status: AttendanceStatus;
   tuitionStatusAtScan: TuitionStatus;
   beepType: 'paid' | 'unpaid';
   source: 'qr_front_camera' | 'manual_admin' | 'qr_image';
+}
+
+export interface StudentScanRecord {
+  id: string;
+  studentId: string;
+  date: string;
+  timestamp: string;
+  scannedAtLabel?: string;
+  status: AttendanceStatus;
+  tuitionStatusAtScan: TuitionStatus;
+  beepType: 'paid' | 'unpaid';
+  source: AttendanceLog['source'];
 }
 
 export interface PeriodEvaluation {
@@ -138,6 +151,8 @@ export interface ScanResponse {
   notRegistered?: boolean;
   periodBlocked?: boolean;
   message: string;
+  scannedAt?: string;
+  scannedAtLabel?: string;
   student?: Student;
   log?: AttendanceLog;
   beepType?: 'paid' | 'unpaid';

@@ -21,6 +21,12 @@ const KEY_LOGS = 'attendanceLogs';
 const KEY_PENDING_SCANS = 'pendingScans';
 const KEY_PENDING_ADMIN_OPS = 'pendingAdminOps';
 const KEY_PENDING_DEV_SETTINGS = 'pendingDevSettings';
+const KEY_ADMIN_OFFLINE_VERIFIER = 'adminOfflineVerifier';
+
+interface OfflinePasscodeVerifier {
+  saltHex: string;
+  hashHex: string;
+}
 
 export interface PendingOfflineScan {
   id: string;
@@ -30,21 +36,38 @@ export interface PendingOfflineScan {
   date: string;
 }
 
+export type ScanPurgeScope = 'day' | 'month' | 'year' | 'range';
+
+export interface ScanPurgeParams {
+  scope: ScanPurgeScope;
+  value?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
 export type PendingAdminOp =
-  | {id: string; type: 'create'; payload: Record<string, unknown>}
+  | {id: string; type: 'create'; tempId?: string; payload: Record<string, unknown>}
   | {id: string; type: 'update'; studentId: string; payload: Record<string, unknown>}
   | {id: string; type: 'delete'; studentId: string}
   | {id: string; type: 'import'; rows: Array<Record<string, unknown>>}
-  | {id: string; type: 'attendance'; studentId: string; status: AttendanceStatus; date: string};
+  | {id: string; type: 'attendance'; studentId: string; status: AttendanceStatus; date: string}
+  | {id: string; type: 'purgeScans'; params: ScanPurgeParams};
 
 export interface OfflineSyncState {
   pendingCount: number;
   syncing: boolean;
+  lastSyncedAt: number | null;
+  lastSyncedCount: number;
 }
 
 const memoryFallback = new Map<string, unknown>();
 const listeners = new Set<(state: OfflineSyncState) => void>();
-let currentSyncState: OfflineSyncState = {pendingCount: 0, syncing: false};
+let currentSyncState: OfflineSyncState = {
+  pendingCount: 0,
+  syncing: false,
+  lastSyncedAt: null,
+  lastSyncedCount: 0,
+};
 let flushInProgress: Promise<boolean> | null = null;
 
 function openIdb(): Promise<IDBDatabase | null> {
@@ -137,6 +160,16 @@ export function getTodayDateLocal(): string {
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+export function formatScanDateTimeLocal(dateInput: Date | string): string {
+  const dt = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  if (Number.isNaN(dt.getTime())) return '';
+  return `${dt.toLocaleDateString('fr-FR')} à ${dt.toLocaleTimeString('fr-FR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })}`;
 }
 
 export function computeTuitionStatusLocal(montantTotal: number, montantPaye: number): TuitionStatus {
@@ -301,6 +334,11 @@ export async function loadOfflineStudents(): Promise<Student[]> {
   return (await idbGet<Student[]>(KEY_STUDENTS)) || [];
 }
 
+export async function loadOfflineLogs(): Promise<AttendanceLog[]> {
+  const logs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  return [...logs].sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+}
+
 export async function appendLogToOfflineCache(log: AttendanceLog): Promise<void> {
   const logs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
   const nextLogs = [log, ...logs.filter((l) => l.id !== log.id)].slice(0, 500);
@@ -359,11 +397,17 @@ export async function performOfflineScan(
     };
   }
 
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const scannedAtLabel = formatScanDateTimeLocal(nowDate);
+
   const student = findStudentByQrOrMatriculeLocal(students, cleaned);
   if (!student) {
     return {
       found: false,
       notRegistered: true,
+      scannedAt: nowIso,
+      scannedAtLabel,
       message: `NON ENREGISTRE — L’élève ou l’étudiant (« ${cleaned} ») n’est pas enregistré dans la base de données.`,
       sound: bootstrap.settings.sound,
     };
@@ -371,7 +415,6 @@ export async function performOfflineScan(
 
   const beepType = determineBeepTypeLocal(student, bootstrap.settings);
   const today = getTodayDateLocal();
-  const nowIso = new Date().toISOString();
   const logId = `log-off-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   const log: AttendanceLog = {
@@ -383,6 +426,7 @@ export async function performOfflineScan(
     photoUrl: student.photoUrl,
     date: today,
     timestamp: nowIso,
+    scannedAtLabel,
     status: 'present',
     tuitionStatusAtScan: student.scolariteStatut,
     beepType,
@@ -404,6 +448,8 @@ export async function performOfflineScan(
 
   return {
     found: true,
+    scannedAt: nowIso,
+    scannedAtLabel,
     message:
       beepType === 'paid'
         ? 'Scolarité validée (hors-ligne) — Accès autorisé et présence mémorisée.'
@@ -499,7 +545,7 @@ export async function offlineSaveStudent(
   ops.push(
     existingId
       ? {id: `op-${Date.now()}`, type: 'update', studentId: existingId, payload}
-      : {id: `op-${Date.now()}`, type: 'create', payload},
+      : {id: `op-${Date.now()}`, type: 'create', tempId: saved.id, payload},
   );
   await idbSet(KEY_PENDING_ADMIN_OPS, ops);
   await refreshPendingCount();
@@ -621,6 +667,7 @@ export async function offlineMarkAttendance(
   const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
   if (!student || !boot) return;
 
+  const nowMarkIso = new Date().toISOString();
   const log: AttendanceLog = {
     id: `log-off-${Date.now().toString(36)}`,
     studentId: student.id,
@@ -629,7 +676,8 @@ export async function offlineMarkAttendance(
     classe: student.classe,
     photoUrl: student.photoUrl,
     date: dateStr,
-    timestamp: new Date().toISOString(),
+    timestamp: nowMarkIso,
+    scannedAtLabel: formatScanDateTimeLocal(nowMarkIso),
     status,
     tuitionStatusAtScan: student.scolariteStatut,
     beepType: determineBeepTypeLocal(student, boot.settings),
@@ -642,6 +690,78 @@ export async function offlineMarkAttendance(
   ops.push({id: `op-${Date.now()}`, type: 'attendance', studentId, status, date: dateStr});
   await idbSet(KEY_PENDING_ADMIN_OPS, ops);
   await refreshPendingCount();
+}
+
+export function matchesPurgePeriod(dateStr: string, params: ScanPurgeParams): boolean {
+  const val = (params.value || '').trim();
+  if (params.scope === 'day') return /^\d{4}-\d{2}-\d{2}$/.test(val) && dateStr === val;
+  if (params.scope === 'month') return /^\d{4}-\d{2}$/.test(val) && dateStr.startsWith(`${val}-`);
+  if (params.scope === 'year') return /^\d{4}$/.test(val) && dateStr.startsWith(`${val}-`);
+  if (params.scope === 'range') {
+    const start = (params.startDate || '').trim();
+    const end = (params.endDate || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) return false;
+    return dateStr >= start && dateStr <= end;
+  }
+  return false;
+}
+
+export async function offlineCountScansForPurge(params: ScanPurgeParams): Promise<number> {
+  const logs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  return logs.filter((l) => matchesPurgePeriod(l.date, params)).length;
+}
+
+export async function applyPurgeToLocalCache(params: ScanPurgeParams): Promise<number> {
+  const logs = (await idbGet<AttendanceLog[]>(KEY_LOGS)) || [];
+  const nextLogs = logs.filter((l) => !matchesPurgePeriod(l.date, params));
+  const deletedCount = logs.length - nextLogs.length;
+  await idbSet(KEY_LOGS, nextLogs);
+
+  const pendingScans = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
+  const remainingScans = pendingScans.filter((s) => !matchesPurgePeriod(s.date, params));
+  if (remainingScans.length !== pendingScans.length) {
+    await idbSet(KEY_PENDING_SCANS, remainingScans);
+  }
+
+  const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  if (boot) {
+    const students = (await idbGet<Student[]>(KEY_STUDENTS)) || [];
+    const today = getTodayDateLocal();
+    const todayLogs = nextLogs.filter((l) => l.date === today);
+    const updatedBoot: PublicBootstrapData = {
+      ...boot,
+      todayDate: today,
+      recentLogs: todayLogs.slice(0, 25),
+      stats:
+        students.length > 0
+          ? rebuildStats(students, todayLogs, today)
+          : {
+              ...boot.stats,
+              presentToday: Math.min(
+                boot.stats.totalStudents,
+                new Set(todayLogs.filter((l) => l.status === 'present').map((l) => l.studentId)).size,
+              ),
+              absentToday: Math.max(
+                0,
+                boot.stats.totalStudents -
+                  new Set(todayLogs.filter((l) => l.status === 'present').map((l) => l.studentId)).size,
+              ),
+            },
+    };
+    await idbSet(KEY_BOOTSTRAP, updatedBoot);
+  }
+
+  await refreshPendingCount();
+  return deletedCount;
+}
+
+export async function offlinePurgeScans(params: ScanPurgeParams): Promise<{deletedCount: number}> {
+  const deletedCount = await applyPurgeToLocalCache(params);
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push({id: `op-${Date.now()}`, type: 'purgeScans', params});
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+  return {deletedCount};
 }
 
 export async function offlineSaveDevSettings(settings: AppSettings): Promise<void> {
@@ -670,95 +790,12 @@ export async function flushOfflineQueues(tokens?: {
 
   flushInProgress = (async () => {
     let anySynced = false;
+    let syncedItemsCount = 0;
     currentSyncState = {...currentSyncState, syncing: true};
     notifyListeners();
 
     try {
-      // 1. Sync pending QR / manual scans (public sync endpoint)
-      const pendingScans = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
-      if (pendingScans.length > 0) {
-        const res = await fetch('/api/sync/scans', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({items: pendingScans}),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {syncedIds?: string[]};
-          const syncedSet = new Set(data.syncedIds || []);
-          const remaining = pendingScans.filter((s) => !syncedSet.has(s.id));
-          await idbSet(KEY_PENDING_SCANS, remaining);
-          if (syncedSet.size > 0) anySynced = true;
-        }
-      }
-
-      // 2. Sync pending Admin ops if admin token is available
-      const adminToken = tokens?.adminToken || tokens?.devToken;
-      const pendingAdminOps = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
-      if (adminToken && pendingAdminOps.length > 0) {
-        const remainingOps: PendingAdminOp[] = [];
-        for (const op of pendingAdminOps) {
-          try {
-            let res: Response;
-            if (op.type === 'create') {
-              res = await fetch('/api/admin/students', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${adminToken}`,
-                },
-                body: JSON.stringify(op.payload),
-              });
-            } else if (op.type === 'update') {
-              res = await fetch(`/api/admin/students/${encodeURIComponent(op.studentId)}`, {
-                method: 'PUT',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${adminToken}`,
-                },
-                body: JSON.stringify(op.payload),
-              });
-            } else if (op.type === 'delete') {
-              res = await fetch(`/api/admin/students/${encodeURIComponent(op.studentId)}`, {
-                method: 'DELETE',
-                headers: {Authorization: `Bearer ${adminToken}`},
-              });
-            } else if (op.type === 'import') {
-              res = await fetch('/api/admin/students/import', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${adminToken}`,
-                },
-                body: JSON.stringify({rows: op.rows}),
-              });
-            } else {
-              res = await fetch('/api/admin/attendance/mark', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${adminToken}`,
-                },
-                body: JSON.stringify({
-                  studentId: op.studentId,
-                  status: op.status,
-                  date: op.date,
-                }),
-              });
-            }
-
-            if (res.ok || res.status === 404 || res.status === 409) {
-              anySynced = true;
-            } else {
-              remainingOps.push(op);
-            }
-          } catch {
-            remainingOps.push(op);
-          }
-        }
-        await idbSet(KEY_PENDING_ADMIN_OPS, remainingOps);
-      }
-
-      // 3. Sync pending Dev settings if dev token is available
+      // 1. Sync pending Dev settings first so period/beep rules on server are current
       const devToken = tokens?.devToken;
       const pendingDev = await idbGet<AppSettings>(KEY_PENDING_DEV_SETTINGS);
       if (devToken && pendingDev) {
@@ -774,9 +811,121 @@ export async function flushOfflineQueues(tokens?: {
           if (res.ok) {
             await idbSet(KEY_PENDING_DEV_SETTINGS, null);
             anySynced = true;
+            syncedItemsCount++;
           }
         } catch {
           // keep queued
+        }
+      }
+
+      // 2. Sync pending Admin ops before pending scans so newly added students exist on server
+      const adminToken = tokens?.adminToken || tokens?.devToken;
+      const pendingAdminOps = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+      if (adminToken && pendingAdminOps.length > 0) {
+        const remainingOps: PendingAdminOp[] = [];
+        const idAliases = new Map<string, string>();
+        for (const op of pendingAdminOps) {
+          try {
+            let res: Response;
+            if (op.type === 'create') {
+              res = await fetch('/api/admin/students', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify(op.payload),
+              });
+              if (res.ok && op.tempId) {
+                try {
+                  const created = (await res.clone().json()) as {student?: Student};
+                  if (created.student?.id) {
+                    idAliases.set(op.tempId, created.student.id);
+                  }
+                } catch {
+                  // ignore parse issue
+                }
+              }
+            } else if (op.type === 'update') {
+              const targetId = idAliases.get(op.studentId) || op.studentId;
+              res = await fetch(`/api/admin/students/${encodeURIComponent(targetId)}`, {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify(op.payload),
+              });
+            } else if (op.type === 'delete') {
+              const targetId = idAliases.get(op.studentId) || op.studentId;
+              res = await fetch(`/api/admin/students/${encodeURIComponent(targetId)}`, {
+                method: 'DELETE',
+                headers: {Authorization: `Bearer ${adminToken}`},
+              });
+            } else if (op.type === 'import') {
+              res = await fetch('/api/admin/students/import', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({rows: op.rows}),
+              });
+            } else if (op.type === 'purgeScans') {
+              res = await fetch('/api/admin/scans/purge', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify(op.params),
+              });
+            } else {
+              const targetId = idAliases.get(op.studentId) || op.studentId;
+              res = await fetch('/api/admin/attendance/mark', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({
+                  studentId: targetId,
+                  status: op.status,
+                  date: op.date,
+                }),
+              });
+            }
+
+            if (res.ok || res.status === 404 || res.status === 409) {
+              anySynced = true;
+              syncedItemsCount++;
+            } else {
+              remainingOps.push(op);
+            }
+          } catch {
+            remainingOps.push(op);
+          }
+        }
+        await idbSet(KEY_PENDING_ADMIN_OPS, remainingOps);
+      }
+
+      // 3. Sync pending QR / manual scans (public sync endpoint — works without login)
+      const pendingScans = (await idbGet<PendingOfflineScan[]>(KEY_PENDING_SCANS)) || [];
+      if (pendingScans.length > 0) {
+        const res = await fetch('/api/sync/scans', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({items: pendingScans}),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {syncedIds?: string[]};
+          const syncedSet = new Set(data.syncedIds || []);
+          const remaining = pendingScans.filter((s) => !syncedSet.has(s.id));
+          await idbSet(KEY_PENDING_SCANS, remaining);
+          if (syncedSet.size > 0) {
+            anySynced = true;
+            syncedItemsCount += syncedSet.size;
+          }
         }
       }
     } catch {
@@ -784,7 +933,12 @@ export async function flushOfflineQueues(tokens?: {
     } finally {
       flushInProgress = null;
       await refreshPendingCount();
-      currentSyncState = {...currentSyncState, syncing: false};
+      currentSyncState = {
+        ...currentSyncState,
+        syncing: false,
+        lastSyncedAt: anySynced ? Date.now() : currentSyncState.lastSyncedAt,
+        lastSyncedCount: anySynced ? syncedItemsCount : currentSyncState.lastSyncedCount,
+      };
       notifyListeners();
     }
 
@@ -793,3 +947,84 @@ export async function flushOfflineQueues(tokens?: {
 
   return flushInProgress;
 }
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const len = Math.floor(hex.length / 2);
+  const buffer = new ArrayBuffer(len);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+  }
+  return out;
+}
+
+async function derivePasscodePbkdf2(
+  passcode: string,
+  salt: Uint8Array<ArrayBuffer>,
+): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  const encoder = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(passcode),
+    {name: 'PBKDF2'},
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+export async function saveAdminOfflineVerifier(passcode: string): Promise<void> {
+  if (!passcode || typeof crypto === 'undefined' || !crypto.subtle) return;
+  try {
+    const saltBuf = new ArrayBuffer(16);
+    const salt = new Uint8Array(saltBuf);
+    crypto.getRandomValues(salt);
+    const hashHex = await derivePasscodePbkdf2(passcode, salt);
+    if (!hashHex) return;
+    await idbSet<OfflinePasscodeVerifier>(KEY_ADMIN_OFFLINE_VERIFIER, {
+      saltHex: bytesToHex(salt),
+      hashHex,
+    });
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export async function hasAdminOfflineVerifier(): Promise<boolean> {
+  const stored = await idbGet<OfflinePasscodeVerifier>(KEY_ADMIN_OFFLINE_VERIFIER);
+  return Boolean(stored && stored.saltHex && stored.hashHex);
+}
+
+export async function verifyAdminPasscodeOffline(passcode: string): Promise<boolean> {
+  const stored = await idbGet<OfflinePasscodeVerifier>(KEY_ADMIN_OFFLINE_VERIFIER);
+  if (!stored || !stored.saltHex || !stored.hashHex) return false;
+  try {
+    const derived = await derivePasscodePbkdf2(passcode, hexToBytes(stored.saltHex));
+    if (!derived || derived.length !== stored.hashHex.length) return false;
+    let diff = 0;
+    for (let i = 0; i < derived.length; i++) {
+      diff |= derived.charCodeAt(i) ^ stored.hashHex.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+

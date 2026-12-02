@@ -12,7 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
+        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'assets/aistudio/logo_cc8b6b33.jpg'],
         manifest: {
           id: '/',
           name: 'EDUKA — Gestion des Accès & Scolarité',
@@ -51,11 +51,21 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /\/src\/assets\/images\/.*/i,
+              urlPattern: /\/api\/public\/(bootstrap|offline-pack)/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'eduka-public-api-cache',
+                networkTimeoutSeconds: 3,
+                expiration: {maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 30},
+                cacheableResponse: {statuses: [0, 200]},
+              },
+            },
+            {
+              urlPattern: /\/(src\/assets\/images|assets)\/.*/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'edu-local-images-cache',
-                expiration: {maxEntries: 60, maxAgeSeconds: 60 * 60 * 24 * 90},
+                expiration: {maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90},
                 cacheableResponse: {statuses: [0, 200]},
               },
             },

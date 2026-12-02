@@ -258,6 +258,11 @@ async function startServer(): Promise<void> {
           : new Date().toISOString();
 
       const beepType = determineBeepType(student, db.settings);
+      const scannedAtLabel = `${new Date(ts).toLocaleDateString('fr-FR')} à ${new Date(ts).toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })}`;
       const log: AttendanceLog = {
         id: logId,
         studentId: student.id,
@@ -267,6 +272,7 @@ async function startServer(): Promise<void> {
         photoUrl: student.photoUrl,
         date: dateStr,
         timestamp: ts,
+        scannedAtLabel,
         status: 'present',
         tuitionStatusAtScan: student.scolariteStatut,
         beepType,
@@ -313,11 +319,21 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const scannedAtLabel = `${nowDate.toLocaleDateString('fr-FR')} à ${nowDate.toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })}`;
+
     const student = findStudentByQrOrMatricule(db.students, qrPayload);
     if (!student) {
       res.status(404).json({
         found: false,
         notRegistered: true,
+        scannedAt: nowIso,
+        scannedAtLabel,
         message: `NON ENREGISTRE — L’élève ou l’étudiant (« ${qrPayload} ») n’est pas enregistré dans la base de données.`,
         sound: db.settings.sound,
       } satisfies ScanResponse);
@@ -326,7 +342,6 @@ async function startServer(): Promise<void> {
 
     const beepType = determineBeepType(student, db.settings);
     const today = getTodayDateStr();
-    const nowIso = new Date().toISOString();
 
     const log: AttendanceLog = {
       id: `log-${crypto.randomUUID().slice(0, 10)}`,
@@ -337,6 +352,7 @@ async function startServer(): Promise<void> {
       photoUrl: student.photoUrl,
       date: today,
       timestamp: nowIso,
+      scannedAtLabel,
       status: 'present',
       tuitionStatusAtScan: student.scolariteStatut,
       beepType,
@@ -351,6 +367,8 @@ async function startServer(): Promise<void> {
 
     const response: ScanResponse = {
       found: true,
+      scannedAt: nowIso,
+      scannedAtLabel,
       message:
         beepType === 'paid'
           ? 'Scolarité validée — Accès autorisé et présence enregistrée.'
@@ -366,7 +384,20 @@ async function startServer(): Promise<void> {
   // Admin Student CRUD & Attendance Management
   app.get('/api/admin/students', requireRole(['admin', 'dev']), (_req, res) => {
     const db = loadDb();
-    res.json({students: db.students});
+    const scanRecords = [...db.attendanceLogs]
+      .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1))
+      .map((l) => ({
+        id: l.id,
+        studentId: l.studentId,
+        date: l.date,
+        timestamp: l.timestamp,
+        scannedAtLabel: l.scannedAtLabel,
+        status: l.status,
+        tuitionStatusAtScan: l.tuitionStatusAtScan,
+        beepType: l.beepType,
+        source: l.source,
+      }));
+    res.json({students: db.students, scanRecords});
   });
 
   app.post('/api/admin/students', requireRole(['admin', 'dev']), (req, res) => {
@@ -589,6 +620,8 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const nowMark = new Date();
+    const nowMarkIso = nowMark.toISOString();
     const log: AttendanceLog = {
       id: `log-${crypto.randomUUID().slice(0, 10)}`,
       studentId: student.id,
@@ -597,7 +630,12 @@ async function startServer(): Promise<void> {
       classe: student.classe,
       photoUrl: student.photoUrl,
       date: dateStr,
-      timestamp: new Date().toISOString(),
+      timestamp: nowMarkIso,
+      scannedAtLabel: `${nowMark.toLocaleDateString('fr-FR')} à ${nowMark.toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })}`,
       status,
       tuitionStatusAtScan: student.scolariteStatut,
       beepType: determineBeepType(student, db.settings),
@@ -607,6 +645,93 @@ async function startServer(): Promise<void> {
     db.attendanceLogs.unshift(log);
     saveDb(db);
     res.json({log});
+  });
+
+  // Admin: Count or Purge scans by period (day, month, year, or custom date range)
+  const buildScanPeriodPredicate = (
+    scopeRaw: unknown,
+    valueRaw: unknown,
+    startRaw: unknown,
+    endRaw: unknown,
+  ): {ok: true; label: string; matches: (dateStr: string) => boolean} | {ok: false; error: string} => {
+    const scope = typeof scopeRaw === 'string' ? scopeRaw : '';
+    const value = typeof valueRaw === 'string' ? valueRaw.trim() : '';
+    const startDate = typeof startRaw === 'string' ? startRaw.trim() : '';
+    const endDate = typeof endRaw === 'string' ? endRaw.trim() : '';
+
+    if (scope === 'day') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return {ok: false, error: 'Date invalide (format AAAA-MM-JJ requis).'};
+      }
+      return {ok: true, label: `le ${value}`, matches: (d) => d === value};
+    }
+    if (scope === 'month') {
+      if (!/^\d{4}-\d{2}$/.test(value)) {
+        return {ok: false, error: 'Mois invalide (format AAAA-MM requis).'};
+      }
+      return {ok: true, label: `le mois ${value}`, matches: (d) => d.startsWith(`${value}-`)};
+    }
+    if (scope === 'year') {
+      if (!/^\d{4}$/.test(value)) {
+        return {ok: false, error: 'Année invalide (4 chiffres requis).'};
+      }
+      return {ok: true, label: `l’année ${value}`, matches: (d) => d.startsWith(`${value}-`)};
+    }
+    if (scope === 'range') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+        return {ok: false, error: 'Plage de dates invalide.'};
+      }
+      if (startDate > endDate) {
+        return {ok: false, error: 'La date de début doit être antérieure ou égale à la date de fin.'};
+      }
+      return {
+        ok: true,
+        label: `du ${startDate} au ${endDate}`,
+        matches: (d) => d >= startDate && d <= endDate,
+      };
+    }
+    return {ok: false, error: 'Type de période invalide (jour, mois, année ou plage).'};
+  };
+
+  app.get('/api/admin/scans/count', requireRole(['admin', 'dev']), (req, res) => {
+    const parsed = buildScanPeriodPredicate(
+      req.query.scope,
+      req.query.value,
+      req.query.startDate,
+      req.query.endDate,
+    );
+    if (!parsed.ok) {
+      res.status(400).json({error: parsed.error});
+      return;
+    }
+    const db = loadDb();
+    const count = db.attendanceLogs.filter((l) => parsed.matches(l.date)).length;
+    res.json({count, label: parsed.label});
+  });
+
+  app.post('/api/admin/scans/purge', requireRole(['admin', 'dev']), (req, res) => {
+    const parsed = buildScanPeriodPredicate(
+      req.body?.scope,
+      req.body?.value,
+      req.body?.startDate,
+      req.body?.endDate,
+    );
+    if (!parsed.ok) {
+      res.status(400).json({error: parsed.error});
+      return;
+    }
+    const db = loadDb();
+    const before = db.attendanceLogs.length;
+    db.attendanceLogs = db.attendanceLogs.filter((l) => !parsed.matches(l.date));
+    const deletedCount = before - db.attendanceLogs.length;
+    if (deletedCount > 0) {
+      saveDb(db);
+    }
+    res.json({
+      deletedCount,
+      remainingCount: db.attendanceLogs.length,
+      label: parsed.label,
+    });
   });
 
   // Developer Settings
@@ -718,7 +843,7 @@ async function startServer(): Promise<void> {
         allowPartialTuitionBeepPositive: Boolean(body.usagePeriod?.allowPartialTuitionBeepPositive),
       },
       sound: {
-        volume: Math.min(100, Math.max(0, Number(body.sound?.volume ?? db.settings.sound.volume))),
+        volume: Math.min(150, Math.max(0, Number(body.sound?.volume ?? db.settings.sound.volume))),
         vibrateEnabled:
           body.sound?.vibrateEnabled !== undefined
             ? Boolean(body.sound.vibrateEnabled)

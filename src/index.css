@@ -30,6 +30,20 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+@keyframes scan-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.animate-scan-countdown {
+  transform-origin: left center;
+  animation: scan-countdown 4.5s linear forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

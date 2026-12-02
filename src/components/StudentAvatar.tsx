@@ -1,9 +1,9 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 
 interface StudentAvatarProps {
   src?: string;
   name: string;
-  size?: 'sm' | 'md' | 'lg' | 'xl';
+  size?: 'sm' | 'md' | 'lg' | 'xl' | '2xl';
   className?: string;
 }
 
@@ -12,6 +12,7 @@ const SIZE_CLASSES: Record<NonNullable<StudentAvatarProps['size']>, string> = {
   md: 'w-12 h-12 text-sm',
   lg: 'w-16 h-16 text-base',
   xl: 'w-24 h-24 text-2xl',
+  '2xl': 'w-36 h-36 sm:w-44 sm:h-44 text-4xl sm:text-5xl',
 };
 
 function getInitials(name: string): string {
@@ -28,6 +29,11 @@ export const StudentAvatar: React.FC<StudentAvatarProps> = ({
   className = '',
 }) => {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
   const sizeClass = SIZE_CLASSES[size];
 
   if (!src || failed) {

@@ -75,15 +75,28 @@ export const PWAInstallButton: React.FC<{variant?: 'compact' | 'full'}> = ({vari
   return null;
 };
 
-export const OfflineIndicator: React.FC = () => {
+export const OfflineIndicator: React.FC<{onSyncNow?: () => void}> = ({onSyncNow}) => {
   const isOnline = useOnlineStatus();
-  const [syncState, setSyncState] = useState<OfflineSyncState>({pendingCount: 0, syncing: false});
+  const [syncState, setSyncState] = useState<OfflineSyncState>({
+    pendingCount: 0,
+    syncing: false,
+    lastSyncedAt: null,
+    lastSyncedCount: 0,
+  });
+  const [showSyncedBanner, setShowSyncedBanner] = useState(false);
 
   useEffect(() => {
     return subscribeOfflineSyncState(setSyncState);
   }, []);
 
-  if (isOnline && !syncState.syncing && syncState.pendingCount === 0) {
+  useEffect(() => {
+    if (!syncState.lastSyncedAt || syncState.lastSyncedCount <= 0) return;
+    setShowSyncedBanner(true);
+    const timer = window.setTimeout(() => setShowSyncedBanner(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [syncState.lastSyncedAt, syncState.lastSyncedCount]);
+
+  if (isOnline && !syncState.syncing && syncState.pendingCount === 0 && !showSyncedBanner) {
     return null;
   }
 
@@ -94,12 +107,38 @@ export const OfflineIndicator: React.FC = () => {
       }`}
     >
       {isOnline ? (
-        <>
-          <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncState.syncing ? 'animate-spin' : ''}`} />
-          <span>
-            Synchronisation ({syncState.pendingCount} élément{syncState.pendingCount > 1 ? 's' : ''})...
-          </span>
-        </>
+        syncState.syncing ? (
+          <>
+            <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" />
+            <span>
+              Synchronisation ({syncState.pendingCount} élément{syncState.pendingCount > 1 ? 's' : ''})...
+            </span>
+          </>
+        ) : syncState.pendingCount > 0 ? (
+          <>
+            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {syncState.pendingCount} élément{syncState.pendingCount > 1 ? 's' : ''} à synchroniser
+            </span>
+            {onSyncNow && (
+              <button
+                type="button"
+                onClick={onSyncNow}
+                className="ml-1 px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-bold cursor-pointer"
+              >
+                Synchroniser
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Synchronisé ({syncState.lastSyncedCount} élément
+              {syncState.lastSyncedCount > 1 ? 's' : ''})
+            </span>
+          </>
+        )
       ) : (
         <>
           <WifiOff className="w-3.5 h-3.5 shrink-0" />

@@ -13,7 +13,11 @@ function tuitionLabel(status: Student['scolariteStatut']): string {
   return 'Impayé';
 }
 
-export function exportStudentsPdf(students: Student[], settings: AppSettings): void {
+export function exportStudentsPdf(
+  students: Student[],
+  settings: AppSettings,
+  lastScanByStudent?: Record<string, string>,
+): void {
   const doc = new jsPDF({orientation: 'landscape', unit: 'mm', format: 'a4'});
   const nowLabel = new Date().toLocaleDateString('fr-FR', {
     day: '2-digit',
@@ -66,6 +70,7 @@ export function exportStudentsPdf(students: Student[], settings: AppSettings): v
     formatMoney(s.montantPaye, settings.currency),
     formatMoney(s.montantTotal, settings.currency),
     tuitionLabel(s.scolariteStatut),
+    lastScanByStudent?.[s.id] || 'Aucun',
   ]);
 
   autoTable(doc, {
@@ -81,6 +86,7 @@ export function exportStudentsPdf(students: Student[], settings: AppSettings): v
         'Montant Payé',
         'Total Scolarité',
         'Statut',
+        'Dernier scan',
       ],
     ],
     body: rows,
