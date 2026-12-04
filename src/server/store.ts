@@ -6,10 +6,28 @@ import type {
   AttendanceLog,
   AttendanceStatus,
   BeepDefinition,
+  ClockSettings,
   PeriodEvaluation,
   Student,
   TuitionStatus,
 } from '../types.ts';
+
+export const DEFAULT_PRESENTATION_IMAGE_URL = '/src/assets/images/edu_campus_hero_1795952715727.jpg';
+
+export function createDefaultClockSettings(enabled = true): ClockSettings {
+  return {
+    enabled,
+    mode: 'live',
+    showSeconds: false,
+    showDate: true,
+    timeFormat: '24h',
+    label: 'Heure actuelle',
+    theme: 'emerald',
+    customDate: getTodayDateStr(),
+    customTime: '08:00',
+    offsetMinutes: 0,
+  };
+}
 
 export const MAX_DATABASE_BEEPS = 10;
 
@@ -304,6 +322,8 @@ function createInitialDatabase(): DatabaseSchema {
       academicYear: `${year} - ${year + 1}`,
       currency: 'FCFA',
       showDigitalClock: true,
+      clockSettings: createDefaultClockSettings(true),
+      presentationImageUrl: DEFAULT_PRESENTATION_IMAGE_URL,
       usagePeriod: {
         startDate: `${year}-01-01`,
         endDate: `${year + 1}-12-31`,
@@ -371,6 +391,14 @@ export function loadDb(): DatabaseSchema {
       parsed.settings.showDigitalClock = true;
     }
     let mutated = false;
+    if (!parsed.settings.clockSettings) {
+      parsed.settings.clockSettings = createDefaultClockSettings(parsed.settings.showDigitalClock);
+      mutated = true;
+    }
+    if (!parsed.settings.presentationImageUrl) {
+      parsed.settings.presentationImageUrl = DEFAULT_PRESENTATION_IMAGE_URL;
+      mutated = true;
+    }
     if (!Array.isArray(parsed.settings.sound?.beeps) || parsed.settings.sound.beeps.length === 0) {
       parsed.settings.sound.beeps = createDefaultBeeps();
       parsed.settings.sound.paidBeepId = 'bip-pay-1';

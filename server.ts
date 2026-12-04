@@ -11,11 +11,16 @@ import type {
   AuthRole,
   BeepDefinition,
   BeepWaveform,
+  ClockSettings,
+  EntryCheckResponse,
+  EntryCheckScope,
+  EntryPresenceStatus,
   OfflinePackResponse,
   PublicBootstrapData,
   PublicStudentCard,
   ScanResponse,
   Student,
+  StudentEntryCheckRow,
 } from './src/types.ts';
 import {
   claimFirstRunPasscode,
@@ -30,6 +35,8 @@ import {
   buildAttendanceSnapshotForDate,
   computeTuitionStatus,
   createDefaultBeeps,
+  createDefaultClockSettings,
+  DEFAULT_PRESENTATION_IMAGE_URL,
   determineBeepType,
   evaluateUsagePeriod,
   findStudentByQrOrMatricule,
@@ -59,11 +66,35 @@ function sanitizePhotoUrl(value: unknown): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('/src/assets/images/')) return trimmed;
+  if (trimmed.startsWith('/src/assets/images/') && !trimmed.includes('..')) return trimmed;
   if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed) && trimmed.length < 3_000_000) {
     return trimmed;
   }
   return '';
+}
+
+function sanitizePresentationImageUrl(value: unknown): {ok: boolean; url: string} {
+  if (value === undefined || value === null) {
+    return {ok: true, url: DEFAULT_PRESENTATION_IMAGE_URL};
+  }
+  if (typeof value !== 'string') {
+    return {ok: false, url: ''};
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return {ok: true, url: DEFAULT_PRESENTATION_IMAGE_URL};
+  }
+  if (
+    (trimmed.startsWith('/src/assets/images/') || trimmed.startsWith('/assets/aistudio/')) &&
+    !trimmed.includes('..') &&
+    /^\/[a-zA-Z0-9/_.-]+\.(jpe?g|png|webp)$/i.test(trimmed)
+  ) {
+    return {ok: true, url: trimmed};
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed) && trimmed.length <= 4_500_000) {
+    return {ok: true, url: trimmed};
+  }
+  return {ok: false, url: ''};
 }
 
 function sanitizeAudioDataUrl(value: unknown): {ok: boolean; dataUrl: string} {
@@ -585,6 +616,82 @@ async function startServer(): Promise<void> {
     res.json({added, updated, skipped, total: db.students.length});
   });
 
+  // Bulk Student Photos Assignment
+  app.post('/api/admin/students/photos', requireRole(['admin', 'dev']), (req, res) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      res.status(400).json({error: 'Aucune photo valide reçue.'});
+      return;
+    }
+    if (items.length > 500) {
+      res.status(400).json({error: 'Maximum 500 photos autorisées par envoi.'});
+      return;
+    }
+
+    const db = loadDb();
+    const studentMap = new Map(db.students.map((s) => [s.id, s]));
+    const updatedPhotos = new Map<string, string>();
+    const nowIso = new Date().toISOString();
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') {
+        skippedCount++;
+        continue;
+      }
+      const studentId = sanitizeString(raw.studentId, 60);
+      const photoUrl = sanitizePhotoUrl(raw.photoUrl);
+      if (!studentId || !photoUrl) {
+        skippedCount++;
+        continue;
+      }
+      const student = studentMap.get(studentId);
+      if (!student) {
+        skippedCount++;
+        continue;
+      }
+      student.photoUrl = photoUrl;
+      student.updatedAt = nowIso;
+      updatedPhotos.set(student.id, photoUrl);
+      updatedCount++;
+    }
+
+    if (updatedCount > 0) {
+      for (const log of db.attendanceLogs) {
+        const nextPhoto = updatedPhotos.get(log.studentId);
+        if (nextPhoto) {
+          log.photoUrl = nextPhoto;
+        }
+      }
+      saveDb(db);
+    }
+
+    res.json({updatedCount, skippedCount});
+  });
+
+  // Update Presentation Page Hero Image (Admin or Dev)
+  app.put('/api/admin/presentation-image', requireRole(['admin', 'dev']), (req, res) => {
+    const check = sanitizePresentationImageUrl(req.body?.presentationImageUrl);
+    if (!check.ok) {
+      res.status(400).json({
+        error: 'Format d’image invalide ou fichier trop volumineux (JPG, PNG ou WEBP, max 3 Mo).',
+      });
+      return;
+    }
+
+    const db = loadDb();
+    db.settings = {
+      ...db.settings,
+      presentationImageUrl: check.url,
+    };
+    saveDb(db);
+    res.json({
+      settings: db.settings,
+      presentationImageUrl: check.url,
+    });
+  });
+
   // Attendance register by date
   app.get('/api/admin/attendance', requireRole(['admin', 'dev']), (req, res) => {
     const db = loadDb();
@@ -598,6 +705,129 @@ async function startServer(): Promise<void> {
       .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
 
     res.json({date: dateParam, snapshot, logs});
+  });
+
+  // Entry status verification by hour, day, or month with student name search
+  app.get('/api/admin/attendance/check', requireRole(['admin', 'dev']), (req, res) => {
+    const db = loadDb();
+    const scopeRaw = typeof req.query.scope === 'string' ? req.query.scope : 'day';
+    const scope: EntryCheckScope =
+      scopeRaw === 'hour' || scopeRaw === 'month' ? scopeRaw : 'day';
+
+    const dateParam =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : getTodayDateStr();
+    const hourNum = Math.min(23, Math.max(0, Math.floor(Number(req.query.hour) || 0)));
+    const hourPadded = String(hourNum).padStart(2, '0');
+    const monthParam =
+      typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+        ? req.query.month
+        : getTodayDateStr().slice(0, 7);
+
+    const startIsoRaw = typeof req.query.startIso === 'string' ? req.query.startIso.trim() : '';
+    const endIsoRaw = typeof req.query.endIso === 'string' ? req.query.endIso.trim() : '';
+    const hasValidRange =
+      startIsoRaw &&
+      endIsoRaw &&
+      !Number.isNaN(Date.parse(startIsoRaw)) &&
+      !Number.isNaN(Date.parse(endIsoRaw));
+
+    const queryText = sanitizeString(req.query.q, 120)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const queryTokens = queryText.split(/\s+/).filter(Boolean);
+
+    const matchesStudentQuery = (s: Student): boolean => {
+      if (queryTokens.length === 0) return true;
+      const haystack = `${s.nom} ${s.prenom} ${s.matricule} ${s.classe}`
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      return queryTokens.every((tok) => haystack.includes(tok));
+    };
+
+    const startMs = hasValidRange ? Date.parse(startIsoRaw) : 0;
+    const endMs = hasValidRange ? Date.parse(endIsoRaw) : 0;
+
+    let periodLabel = dateParam;
+    let periodLogs: AttendanceLog[] = [];
+
+    if (scope === 'hour') {
+      periodLabel = `${dateParam} · ${hourPadded}h00 – ${hourPadded}h59`;
+      periodLogs = db.attendanceLogs.filter((l) => {
+        if (hasValidRange) {
+          const t = Date.parse(l.timestamp);
+          return !Number.isNaN(t) && t >= startMs && t <= endMs;
+        }
+        const dt = new Date(l.timestamp);
+        return l.date === dateParam && !Number.isNaN(dt.getTime()) && dt.getHours() === hourNum;
+      });
+    } else if (scope === 'month') {
+      periodLabel = `Mois ${monthParam}`;
+      periodLogs = db.attendanceLogs.filter((l) => l.date.startsWith(`${monthParam}-`));
+    } else {
+      periodLabel = `Journée du ${dateParam}`;
+      periodLogs = db.attendanceLogs.filter((l) => l.date === dateParam);
+    }
+
+    periodLogs.sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+
+    const logsByStudent = new Map<string, AttendanceLog[]>();
+    for (const log of periodLogs) {
+      const list = logsByStudent.get(log.studentId);
+      if (list) list.push(log);
+      else logsByStudent.set(log.studentId, [log]);
+    }
+
+    const filteredStudents = db.students.filter(matchesStudentQuery);
+    let entered = 0;
+    let justified = 0;
+    let notEntered = 0;
+
+    const rows: StudentEntryCheckRow[] = filteredStudents.map((student) => {
+      const studentLogs = logsByStudent.get(student.id) || [];
+      const presentLogs = studentLogs.filter((l) => l.status === 'present');
+      const justifiedLogs = studentLogs.filter((l) => l.status === 'justifie');
+
+      let entryStatus: EntryPresenceStatus = 'not_entered';
+      if (presentLogs.length > 0) {
+        entryStatus = 'entered';
+        entered++;
+      } else if (justifiedLogs.length > 0) {
+        entryStatus = 'justified';
+        justified++;
+      } else {
+        notEntered++;
+      }
+
+      const distinctDays = new Set(presentLogs.map((l) => l.date)).size;
+      const latestLog = presentLogs[0] || justifiedLogs[0] || studentLogs[0] || null;
+
+      return {
+        student,
+        entryStatus,
+        entryCount: presentLogs.length,
+        distinctDays,
+        latestLog,
+        logs: studentLogs,
+      };
+    });
+
+    const payload: EntryCheckResponse = {
+      scope,
+      periodLabel,
+      summary: {
+        total: rows.length,
+        entered,
+        justified,
+        notEntered,
+      },
+      rows,
+    };
+
+    res.json(payload);
   });
 
   app.post('/api/admin/attendance/mark', requireRole(['admin', 'dev']), (req, res) => {
@@ -817,6 +1047,53 @@ async function startServer(): Promise<void> {
       fallbackBeeps.find((b) => b.category === 'unpaid') ||
       fallbackBeeps[0];
 
+    const baseClock = db.settings.clockSettings || createDefaultClockSettings(db.settings.showDigitalClock);
+    const rawClock = body.clockSettings;
+    const clockEnabled =
+      rawClock?.enabled !== undefined
+        ? Boolean(rawClock.enabled)
+        : body.showDigitalClock !== undefined
+          ? Boolean(body.showDigitalClock)
+          : baseClock.enabled;
+
+    const clockMode: ClockSettings['mode'] =
+      rawClock?.mode === 'offset' || rawClock?.mode === 'fixed' || rawClock?.mode === 'live'
+        ? rawClock.mode
+        : baseClock.mode;
+    const clockTheme: ClockSettings['theme'] =
+      rawClock?.theme === 'orange' || rawClock?.theme === 'slate' || rawClock?.theme === 'emerald'
+        ? rawClock.theme
+        : baseClock.theme;
+    const rawOffset = Number(rawClock?.offsetMinutes);
+    const offsetMinutes = Number.isFinite(rawOffset)
+      ? Math.max(-1440, Math.min(1440, Math.round(rawOffset)))
+      : baseClock.offsetMinutes;
+    const customDateRaw = sanitizeString(rawClock?.customDate, 10);
+    const customTimeRaw = sanitizeString(rawClock?.customTime, 5);
+
+    const nextClockSettings: ClockSettings = {
+      enabled: clockEnabled,
+      mode: clockMode,
+      showSeconds:
+        rawClock?.showSeconds !== undefined ? Boolean(rawClock.showSeconds) : baseClock.showSeconds,
+      showDate: rawClock?.showDate !== undefined ? Boolean(rawClock.showDate) : baseClock.showDate,
+      timeFormat:
+        rawClock?.timeFormat === '12h' || rawClock?.timeFormat === '24h'
+          ? rawClock.timeFormat
+          : baseClock.timeFormat,
+      label: sanitizeString(rawClock?.label, 40) || 'Heure actuelle',
+      theme: clockTheme,
+      customDate: /^\d{4}-\d{2}-\d{2}$/.test(customDateRaw) ? customDateRaw : baseClock.customDate,
+      customTime: /^\d{2}:\d{2}$/.test(customTimeRaw) ? customTimeRaw : baseClock.customTime,
+      offsetMinutes,
+    };
+
+    const presImgCheck = sanitizePresentationImageUrl(body.presentationImageUrl);
+    const nextPresentationImageUrl =
+      body.presentationImageUrl !== undefined && presImgCheck.ok
+        ? presImgCheck.url
+        : db.settings.presentationImageUrl || DEFAULT_PRESENTATION_IMAGE_URL;
+
     const nextSettings: AppSettings = {
       schoolName: sanitizeString(body.schoolName, 140) || db.settings.schoolName,
       schoolSubtitle: sanitizeString(body.schoolSubtitle, 180) || db.settings.schoolSubtitle,
@@ -825,10 +1102,9 @@ async function startServer(): Promise<void> {
       schoolEmail: sanitizeString(body.schoolEmail, 100),
       academicYear: sanitizeString(body.academicYear, 40) || db.settings.academicYear,
       currency: sanitizeString(body.currency, 20) || db.settings.currency,
-      showDigitalClock:
-        body.showDigitalClock !== undefined
-          ? Boolean(body.showDigitalClock)
-          : db.settings.showDigitalClock,
+      showDigitalClock: clockEnabled,
+      clockSettings: nextClockSettings,
+      presentationImageUrl: nextPresentationImageUrl,
       usagePeriod: {
         startDate: sanitizeString(body.usagePeriod?.startDate, 20) || db.settings.usagePeriod.startDate,
         endDate: sanitizeString(body.usagePeriod?.endDate, 20) || db.settings.usagePeriod.endDate,

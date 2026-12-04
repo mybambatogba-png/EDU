@@ -8,6 +8,8 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Image as ImageIcon,
+  ImagePlus,
   LogOut,
   Pencil,
   Plus,
@@ -23,7 +25,11 @@ import type {
   AppSettings,
   AttendanceLog,
   AttendanceStatus,
+  EntryCheckResponse,
+  EntryCheckScope,
+  EntryPresenceStatus,
   Student,
+  StudentEntryCheckRow,
   StudentScanRecord,
   TuitionStatus,
 } from '../types';
@@ -33,23 +39,42 @@ import {
   loadOfflineLogs,
   loadOfflineStudents,
   offlineBuildAttendanceForDate,
+  offlineBulkSavePhotos,
+  offlineCheckEntryStatus,
   offlineCountScansForPurge,
   offlineDeleteStudent,
   offlineImportExcelStudents,
   offlineMarkAttendance,
   offlinePurgeScans,
+  offlineSavePresentationImage,
   offlineSaveStudent,
   saveOfflineStudents,
   type ScanPurgeParams,
   type ScanPurgeScope,
 } from '../utils/offlineStore';
 import {exportAccessCardsPdf, exportStudentsPdf} from '../utils/pdfExport';
+import {
+  matchFileNameToStudent,
+  PHOTO_MATCH_STRATEGY_LABELS,
+  type PhotoMatchStrategy,
+} from '../utils/photoMatcher';
+import {DEFAULT_PRESENTATION_IMAGE, resolvePresentationImageUrl} from './PresentationView';
 import {StudentAvatar} from './StudentAvatar';
+
+interface BulkPhotoQueueItem {
+  id: string;
+  fileName: string;
+  photoUrl: string;
+  studentId: string | null;
+  matchedBy: string;
+  manualOverride?: boolean;
+}
 
 interface AdminDashboardProps {
   token: string;
   settings: AppSettings;
   onDataChanged: () => void;
+  onSettingsUpdated?: (settings: AppSettings) => void;
   onLogout: () => void;
 }
 
@@ -100,13 +125,43 @@ async function resizeImageToDataUrl(file: File): Promise<string> {
   });
 }
 
+async function resizePresentationImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Lecture de l’image impossible.'));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('Format d’image non pris en charge.'));
+      img.onload = () => {
+        const maxDim = 1400;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   token,
   settings,
   onDataChanged,
+  onSettingsUpdated,
   onLogout,
 }) => {
-  const [subTab, setSubTab] = useState<'students' | 'attendance'>('students');
+  const [subTab, setSubTab] = useState<'students' | 'entryCheck' | 'attendance'>('students');
   const [students, setStudents] = useState<Student[]>([]);
   const [scanRecords, setScanRecords] = useState<StudentScanRecord[]>([]);
   const [historyStudent, setHistoryStudent] = useState<Student | null>(null);
@@ -133,6 +188,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [excelFileName, setExcelFileName] = useState('');
   const [importingExcel, setImportingExcel] = useState(false);
 
+  // Bulk Photos Upload Modal
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
+  const [photoStrategy, setPhotoStrategy] = useState<PhotoMatchStrategy>('auto');
+  const [photoQueue, setPhotoQueue] = useState<BulkPhotoQueueItem[]>([]);
+  const [processingPhotos, setProcessingPhotos] = useState(false);
+  const [savingBulkPhotos, setSavingBulkPhotos] = useState(false);
+
+  // Entry Status Check tab (Hour / Day / Month + Name & First Name search)
+  const [entryScope, setEntryScope] = useState<EntryCheckScope>('day');
+  const [entryDate, setEntryDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [entryHour, setEntryHour] = useState(() => new Date().getHours());
+  const [entryMonth, setEntryMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [entrySearchInput, setEntrySearchInput] = useState('');
+  const [entrySearchSubmitted, setEntrySearchSubmitted] = useState('');
+  const [entryStatusFilter, setEntryStatusFilter] = useState<'all' | EntryPresenceStatus>('all');
+  const [entryClassFilter, setEntryClassFilter] = useState('all');
+  const [entryCheckData, setEntryCheckData] = useState<EntryCheckResponse | null>(null);
+  const [loadingEntryCheck, setLoadingEntryCheck] = useState(false);
+  const [entryDetailRow, setEntryDetailRow] = useState<StudentEntryCheckRow | null>(null);
+
   // Attendance tab
   const [attendanceDate, setAttendanceDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [attendanceSnapshot, setAttendanceSnapshot] = useState<AttendanceSnapshotRow[]>([]);
@@ -152,6 +227,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [purgeConfirmStep, setPurgeConfirmStep] = useState(false);
   const [purgingScans, setPurgingScans] = useState(false);
   const [purgeError, setPurgeError] = useState('');
+
+  // Presentation Page Image Modal
+  const [presImageModalOpen, setPresImageModalOpen] = useState(false);
+  const [presImageDraft, setPresImageDraft] = useState(() =>
+    resolvePresentationImageUrl(settings.presentationImageUrl),
+  );
+  const [processingPresImage, setProcessingPresImage] = useState(false);
+  const [savingPresImage, setSavingPresImage] = useState(false);
+  const [presImageError, setPresImageError] = useState('');
 
   const authHeaders = useMemo(
     () => ({
@@ -224,6 +308,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [token],
   );
 
+  const fetchEntryCheck = useCallback(
+    async (searchQuery = entrySearchSubmitted) => {
+      setLoadingEntryCheck(true);
+      let startIso: string | undefined;
+      let endIso: string | undefined;
+      if (entryScope === 'hour' && /^\d{4}-\d{2}-\d{2}$/.test(entryDate)) {
+        const hh = String(entryHour).padStart(2, '0');
+        const startDt = new Date(`${entryDate}T${hh}:00:00`);
+        const endDt = new Date(`${entryDate}T${hh}:59:59.999`);
+        if (!Number.isNaN(startDt.getTime()) && !Number.isNaN(endDt.getTime())) {
+          startIso = startDt.toISOString();
+          endIso = endDt.toISOString();
+        }
+      }
+
+      const loadOfflineEntry = async () => {
+        const res = await offlineCheckEntryStatus({
+          scope: entryScope,
+          date: entryDate,
+          hour: entryHour,
+          month: entryMonth,
+          startIso,
+          endIso,
+          query: searchQuery,
+        });
+        setEntryCheckData(res);
+      };
+
+      try {
+        if (!navigator.onLine) {
+          await loadOfflineEntry();
+          return;
+        }
+        const qs = new URLSearchParams({
+          scope: entryScope,
+          date: entryDate,
+          hour: String(entryHour),
+          month: entryMonth,
+        });
+        if (startIso && endIso) {
+          qs.set('startIso', startIso);
+          qs.set('endIso', endIso);
+        }
+        if (searchQuery.trim()) {
+          qs.set('q', searchQuery.trim());
+        }
+        const res = await fetch(`/api/admin/attendance/check?${qs.toString()}`, {
+          headers: {Authorization: `Bearer ${token}`},
+        });
+        if (res.status >= 500) throw new Error('server_unreachable');
+        if (res.ok) {
+          const data = (await res.json()) as EntryCheckResponse;
+          setEntryCheckData(data);
+        } else {
+          await loadOfflineEntry();
+        }
+      } catch {
+        await loadOfflineEntry();
+      } finally {
+        setLoadingEntryCheck(false);
+      }
+    },
+    [token, entryScope, entryDate, entryHour, entryMonth, entrySearchSubmitted],
+  );
+
   useEffect(() => {
     void fetchStudents();
   }, [fetchStudents]);
@@ -233,6 +382,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       void fetchAttendance(attendanceDate);
     }
   }, [subTab, attendanceDate, fetchAttendance]);
+
+  useEffect(() => {
+    if (subTab === 'entryCheck') {
+      void fetchEntryCheck(entrySearchSubmitted);
+    }
+  }, [subTab, fetchEntryCheck, entrySearchSubmitted]);
 
   useEffect(() => {
     if (!qrModalStudent) {
@@ -499,6 +654,134 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleBulkPhotoStrategyChange = (nextStrategy: PhotoMatchStrategy) => {
+    setPhotoStrategy(nextStrategy);
+    setPhotoQueue((prev) =>
+      prev.map((item) => {
+        if (item.manualOverride) return item;
+        const match = matchFileNameToStudent(item.fileName, students, nextStrategy);
+        return {
+          ...item,
+          studentId: match.studentId,
+          matchedBy: match.matchedBy,
+        };
+      }),
+    );
+  };
+
+  const processBulkPhotoFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|bmp|gif)$/i.test(f.name),
+    );
+    if (files.length === 0) {
+      setBanner({
+        type: 'err',
+        text: 'Aucune image valide détectée. Sélectionnez des fichiers JPG, PNG ou WEBP depuis votre ordinateur.',
+      });
+      return;
+    }
+
+    setProcessingPhotos(true);
+    setPhotoModalOpen(true);
+    try {
+      const nextItems: BulkPhotoQueueItem[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        try {
+          const dataUrl = await resizeImageToDataUrl(file);
+          const match = matchFileNameToStudent(file.name, students, photoStrategy);
+          nextItems.push({
+            id: `${Date.now()}-${i}-${file.name}`,
+            fileName: file.name,
+            photoUrl: dataUrl,
+            studentId: match.studentId,
+            matchedBy: match.matchedBy,
+          });
+        } catch {
+          // skip unreadable image file
+        }
+      }
+      setPhotoQueue((prev) => [...prev, ...nextItems]);
+    } finally {
+      setProcessingPhotos(false);
+    }
+  };
+
+  const handleBulkPhotoFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      await processBulkPhotoFiles(files);
+    }
+    e.target.value = '';
+  };
+
+  const confirmBulkPhotoUpload = async () => {
+    const readyItems = photoQueue
+      .filter((item): item is BulkPhotoQueueItem & {studentId: string} => Boolean(item.studentId))
+      .map((item) => ({studentId: item.studentId, photoUrl: item.photoUrl}));
+
+    if (readyItems.length === 0) {
+      setBanner({
+        type: 'err',
+        text: 'Aucune photo n’est associée à un élève. Sélectionnez un élève ou renommez selon le critère.',
+      });
+      return;
+    }
+
+    setSavingBulkPhotos(true);
+    setBanner(null);
+
+    const saveOfflinePhotos = async () => {
+      const {updatedCount} = await offlineBulkSavePhotos(readyItems);
+      setPhotoModalOpen(false);
+      setPhotoQueue([]);
+      setStudents(await loadOfflineStudents());
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${updatedCount} photo(s) élève enregistrée(s) hors-ligne (synchronisation auto dès retour réseau).`,
+      });
+    };
+
+    try {
+      if (!navigator.onLine) {
+        await saveOfflinePhotos();
+        return;
+      }
+
+      let totalUpdated = 0;
+      const chunkSize = 50;
+      for (let i = 0; i < readyItems.length; i += chunkSize) {
+        const chunk = readyItems.slice(i, i + chunkSize);
+        const res = await fetch('/api/admin/students/photos', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({items: chunk}),
+        });
+        if (res.status >= 500) throw new Error('server_unreachable');
+        const data = await res.json();
+        if (!res.ok) {
+          setBanner({type: 'err', text: data.error || 'Échec lors de l’enregistrement des photos.'});
+          return;
+        }
+        totalUpdated += Number(data.updatedCount) || 0;
+      }
+
+      setPhotoModalOpen(false);
+      setPhotoQueue([]);
+      await fetchStudents();
+      onDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${totalUpdated} photo(s) enregistrée(s) et associée(s) dans la base élèves.`,
+      });
+    } catch {
+      await saveOfflinePhotos();
+    } finally {
+      setSavingBulkPhotos(false);
+    }
+  };
+
   const handleMarkAttendance = async (studentId: string, status: AttendanceStatus) => {
     try {
       if (!navigator.onLine) {
@@ -645,6 +928,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const openPresImageModal = () => {
+    setPresImageDraft(resolvePresentationImageUrl(settings.presentationImageUrl));
+    setPresImageError('');
+    setPresImageModalOpen(true);
+  };
+
+  const handlePresImageFileSelected = async (file: File | undefined) => {
+    if (!file) return;
+    setPresImageError('');
+    if (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp)$/i.test(file.name)) {
+      setPresImageError('Sélectionnez une image valide (JPG, PNG ou WEBP).');
+      return;
+    }
+    setProcessingPresImage(true);
+    try {
+      const dataUrl = await resizePresentationImageToDataUrl(file);
+      setPresImageDraft(dataUrl);
+    } catch (err) {
+      setPresImageError(err instanceof Error ? err.message : 'Impossible de charger cette image.');
+    } finally {
+      setProcessingPresImage(false);
+    }
+  };
+
+  const savePresentationImage = async (targetUrl: string) => {
+    setSavingPresImage(true);
+    setPresImageError('');
+    const isReset = targetUrl === DEFAULT_PRESENTATION_IMAGE;
+
+    const saveOfflineFallback = async () => {
+      const updatedSettings = await offlineSavePresentationImage(targetUrl);
+      if (updatedSettings && onSettingsUpdated) {
+        onSettingsUpdated(updatedSettings);
+      } else {
+        onDataChanged();
+      }
+      setPresImageModalOpen(false);
+      setBanner({
+        type: 'ok',
+        text: isReset
+          ? 'Image par défaut rétablie hors-ligne (synchronisation auto dès retour réseau).'
+          : 'Image de présentation enregistrée hors-ligne (synchronisation auto dès retour réseau).',
+      });
+    };
+
+    try {
+      if (!navigator.onLine) {
+        await saveOfflineFallback();
+        return;
+      }
+      const res = await fetch('/api/admin/presentation-image', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({presentationImageUrl: targetUrl}),
+      });
+      if (res.status >= 500) throw new Error('server_unreachable');
+      const data = await res.json();
+      if (!res.ok) {
+        setPresImageError(data.error || 'Impossible d’enregistrer cette image.');
+        return;
+      }
+      if (data.settings && onSettingsUpdated) {
+        onSettingsUpdated(data.settings as AppSettings);
+      } else {
+        onDataChanged();
+      }
+      setPresImageModalOpen(false);
+      setBanner({
+        type: 'ok',
+        text: isReset
+          ? 'Image par défaut rétablie sur la page de présentation.'
+          : 'Image de la page de présentation mise à jour avec succès.',
+      });
+    } catch {
+      await saveOfflineFallback();
+    } finally {
+      setSavingPresImage(false);
+    }
+  };
+
   return (
     <div className="space-y-6 pb-10">
       {/* Header Bar */}
@@ -658,7 +1021,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Sub-tab Segmented Control */}
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
             <button
               type="button"
               onClick={() => setSubTab('students')}
@@ -672,6 +1035,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setSubTab('entryCheck')}
+              className={`min-h-[38px] px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+                subTab === 'entryCheck'
+                  ? 'bg-white text-[#0E6B3D] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Contrôle Entrées</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setSubTab('attendance')}
               className={`min-h-[38px] px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 subTab === 'attendance'
@@ -682,6 +1057,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               Présences & Absences
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={openPresImageModal}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-emerald-700/30 bg-emerald-50/80 hover:bg-emerald-100 text-xs font-semibold text-[#0E6B3D] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>Image présentation</span>
+          </button>
 
           <button
             type="button"
@@ -767,6 +1151,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {/* Bulk Photos Upload Button */}
+              <button
+                type="button"
+                onClick={() => setPhotoModalOpen(true)}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl border border-emerald-700/30 bg-white hover:bg-emerald-50 text-[#0E6B3D] text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ImagePlus className="w-4 h-4 text-[#0E6B3D]" />
+                <span>Importer photos (PC)</span>
+              </button>
+
               {/* Upload Excel Button */}
               <label className="min-h-[44px] px-4 py-2.5 rounded-xl border border-orange-300 bg-orange-50 hover:bg-orange-100 text-orange-950 text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer">
                 <Upload className="w-4 h-4 text-orange-600" />
@@ -966,6 +1360,393 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
         </>
+      ) : subTab === 'entryCheck' ? (
+        /* Entry Status Verification Tab (By Hour / Day / Month + Name Search Button) */
+        <div className="space-y-6">
+          <div className="rounded-3xl border border-slate-200 bg-white p-5 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Vérifier le statut d’entrée par heure, jour ou mois
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Contrôlez rapidement si un élève est entré durant un créneau horaire, une journée ou un mois complet.
+                </p>
+              </div>
+
+              {/* Granularity Selector */}
+              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl self-start">
+                {(
+                  [
+                    {id: 'hour', label: 'Par Heure'},
+                    {id: 'day', label: 'Par Jour'},
+                    {id: 'month', label: 'Par Mois'},
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setEntryScope(mode.id)}
+                    className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      entryScope === mode.id
+                        ? 'bg-[#0E6B3D] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Search by Name + Period Pickers + Filters */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setEntrySearchSubmitted(entrySearchInput.trim());
+                void fetchEntryCheck(entrySearchInput.trim());
+              }}
+              className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end"
+            >
+              <div className="lg:col-span-5">
+                <label
+                  htmlFor="entry-search-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Rechercher par nom et prénoms (ou matricule)
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="entry-search-name"
+                      type="text"
+                      value={entrySearchInput}
+                      onChange={(e) => setEntrySearchInput(e.target.value)}
+                      placeholder="Ex : Kouassi Yannick..."
+                      className="w-full min-h-[44px] pl-10 pr-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Search className="w-4 h-4" />
+                    <span>Rechercher</span>
+                  </button>
+                  {(entrySearchSubmitted || entrySearchInput) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEntrySearchInput('');
+                        setEntrySearchSubmitted('');
+                        void fetchEntryCheck('');
+                      }}
+                      title="Réinitialiser la recherche"
+                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      Tout
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {entryScope === 'hour' && (
+                <>
+                  <div className="lg:col-span-2">
+                    <label
+                      htmlFor="entry-hour-date"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Date
+                    </label>
+                    <input
+                      id="entry-hour-date"
+                      type="date"
+                      value={entryDate}
+                      onChange={(e) => setEntryDate(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                  <div className="lg:col-span-2">
+                    <label
+                      htmlFor="entry-hour-slot"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Créneau horaire
+                    </label>
+                    <select
+                      id="entry-hour-slot"
+                      value={entryHour}
+                      onChange={(e) => setEntryHour(Number(e.target.value))}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono tabular-nums"
+                    >
+                      {Array.from({length: 24}, (_, h) => {
+                        const hh = String(h).padStart(2, '0');
+                        return (
+                          <option key={h} value={h}>
+                            {hh}h00 – {hh}h59
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {entryScope === 'day' && (
+                <div className="lg:col-span-4">
+                  <label
+                    htmlFor="entry-day-date"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Jour sélectionné
+                  </label>
+                  <input
+                    id="entry-day-date"
+                    type="date"
+                    value={entryDate}
+                    onChange={(e) => setEntryDate(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              {entryScope === 'month' && (
+                <div className="lg:col-span-4">
+                  <label
+                    htmlFor="entry-month-val"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Mois sélectionné
+                  </label>
+                  <input
+                    id="entry-month-val"
+                    type="month"
+                    value={entryMonth}
+                    onChange={(e) => setEntryMonth(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              <div className="lg:col-span-3 grid grid-cols-2 gap-2">
+                <div>
+                  <label
+                    htmlFor="entry-class-filter"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Classe
+                  </label>
+                  <select
+                    id="entry-class-filter"
+                    value={entryClassFilter}
+                    onChange={(e) => setEntryClassFilter(e.target.value)}
+                    className="w-full min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800"
+                  >
+                    <option value="all">Toutes</option>
+                    {classList.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="entry-status-filter"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Statut d’entrée
+                  </label>
+                  <select
+                    id="entry-status-filter"
+                    value={entryStatusFilter}
+                    onChange={(e) =>
+                      setEntryStatusFilter(e.target.value as 'all' | EntryPresenceStatus)
+                    }
+                    className="w-full min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800"
+                  >
+                    <option value="all">Tous</option>
+                    <option value="entered">Entré(e)s</option>
+                    <option value="not_entered">Non entré(e)s</option>
+                    <option value="justified">Justifié(e)s</option>
+                  </select>
+                </div>
+              </div>
+            </form>
+
+            {/* Period Summary Strip */}
+            {entryCheckData && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-[11px] font-semibold text-slate-500">
+                    Période ({entryCheckData.periodLabel})
+                  </p>
+                  <p className="text-lg font-display font-extrabold text-slate-900 tabular-nums mt-0.5">
+                    {entryCheckData.summary.total} élève{entryCheckData.summary.total > 1 ? 's' : ''}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+                  <p className="text-[11px] font-semibold text-[#0E6B3D]">Entré(e)s</p>
+                  <p className="text-lg font-display font-extrabold text-[#0E6B3D] tabular-nums mt-0.5">
+                    {entryCheckData.summary.entered}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-red-200 bg-red-50/70 px-4 py-3">
+                  <p className="text-[11px] font-semibold text-red-700">Non entré(e)s</p>
+                  <p className="text-lg font-display font-extrabold text-red-700 tabular-nums mt-0.5">
+                    {entryCheckData.summary.notEntered}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-orange-200 bg-orange-50/70 px-4 py-3">
+                  <p className="text-[11px] font-semibold text-orange-700">Justifié(e)s</p>
+                  <p className="text-lg font-display font-extrabold text-orange-700 tabular-nums mt-0.5">
+                    {entryCheckData.summary.justified}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Entry Check Results Table */}
+          <div className="rounded-3xl border border-slate-200 bg-white overflow-hidden">
+            {loadingEntryCheck ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                Vérification du statut d’entrée en cours...
+              </div>
+            ) : !entryCheckData ||
+              entryCheckData.rows.filter((r) => {
+                if (entryClassFilter !== 'all' && r.student.classe !== entryClassFilter) return false;
+                if (entryStatusFilter !== 'all' && r.entryStatus !== entryStatusFilter) return false;
+                return true;
+              }).length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                Aucun élève trouvé pour cette recherche sur la période sélectionnée.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <th className="py-3.5 px-4">Élève / Étudiant</th>
+                      <th className="py-3.5 px-4">Classe</th>
+                      <th className="py-3.5 px-4">Statut d’entrée</th>
+                      <th className="py-3.5 px-4">Scolarité</th>
+                      <th className="py-3.5 px-4">Passages &amp; Horaires</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {entryCheckData.rows
+                      .filter((r) => {
+                        if (entryClassFilter !== 'all' && r.student.classe !== entryClassFilter) {
+                          return false;
+                        }
+                        if (entryStatusFilter !== 'all' && r.entryStatus !== entryStatusFilter) {
+                          return false;
+                        }
+                        return true;
+                      })
+                      .map((row) => {
+                        const {student, entryStatus, entryCount, distinctDays, latestLog} = row;
+                        return (
+                          <tr key={student.id} className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-3.5 px-4">
+                              <div className="flex items-center gap-3">
+                                <StudentAvatar
+                                  src={student.photoUrl}
+                                  name={`${student.prenom} ${student.nom}`}
+                                  size="sm"
+                                />
+                                <div>
+                                  <p className="font-bold text-slate-900">
+                                    {student.prenom} {student.nom}
+                                  </p>
+                                  <p className="text-xs font-mono text-slate-500 tabular-nums">
+                                    {student.matricule}
+                                  </p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-slate-700 whitespace-nowrap">
+                              {student.classe}
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              {entryStatus === 'entered' ? (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-bold text-[#0E6B3D]">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Entré(e)
+                                </span>
+                              ) : entryStatus === 'justified' ? (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-orange-50 border border-orange-200 text-xs font-bold text-orange-700">
+                                  <CalendarCheck className="w-3.5 h-3.5" />
+                                  Justifié(e)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+                                  <UserX className="w-3.5 h-3.5" />
+                                  Non entré(e)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              <span
+                                className={`text-xs font-bold ${
+                                  student.scolariteStatut === 'paye'
+                                    ? 'text-[#0E6B3D]'
+                                    : student.scolariteStatut === 'partiel'
+                                      ? 'text-orange-600'
+                                      : 'text-red-700'
+                                }`}
+                              >
+                                {student.scolariteStatut === 'paye'
+                                  ? 'Payée'
+                                  : student.scolariteStatut === 'partiel'
+                                    ? 'Partielle'
+                                    : 'Impayée'}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              {latestLog ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setEntryDetailRow(row)}
+                                  className="text-left group cursor-pointer"
+                                >
+                                  <p className="text-xs font-mono font-semibold text-slate-800 group-hover:text-orange-600 tabular-nums inline-flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-[#0E6B3D]" />
+                                    <span>
+                                      {latestLog.scannedAtLabel ||
+                                        `${new Date(latestLog.timestamp).toLocaleDateString('fr-FR')} à ${new Date(
+                                          latestLog.timestamp,
+                                        ).toLocaleTimeString('fr-FR', {
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                          second: '2-digit',
+                                        })}`}
+                                    </span>
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 group-hover:text-orange-600">
+                                    {entryCount} entrée{entryCount > 1 ? 's' : ''}
+                                    {entryScope === 'month' && distinctDays > 0
+                                      ? ` · ${distinctDays} jour${distinctDays > 1 ? 's' : ''}`
+                                      : ''}{' '}
+                                    · Voir détails
+                                  </p>
+                                </button>
+                              ) : (
+                                <span className="text-xs text-slate-400">Aucune entrée enregistrée</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
         /* Attendance & Absences Tab */
         <div className="space-y-6">
@@ -1665,6 +2446,440 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   ))}
                 </ul>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Bulk Student Photos Upload Modal */}
+      {photoModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-3xl rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden my-auto">
+            <div className="px-6 py-4 bg-[#0E6B3D] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                  <ImagePlus className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold leading-tight">
+                    Téléverser les photos des élèves depuis un ordinateur
+                  </h2>
+                  <p className="text-xs text-emerald-100">
+                    Association automatique par matricule, nom/prénoms/date de naissance ou autre identifiant
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPhotoModalOpen(false)}
+                className="p-2 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {/* Matching Rule Selector + File Pickers */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                <div className="md:col-span-7">
+                  <label
+                    htmlFor="photo-match-strategy"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Critère d’association des fichiers photos :
+                  </label>
+                  <select
+                    id="photo-match-strategy"
+                    value={photoStrategy}
+                    onChange={(e) => handleBulkPhotoStrategyChange(e.target.value as PhotoMatchStrategy)}
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  >
+                    {PHOTO_MATCH_STRATEGY_LABELS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1.5 text-[11px] text-slate-500">
+                    {PHOTO_MATCH_STRATEGY_LABELS.find((o) => o.value === photoStrategy)?.hint}
+                  </p>
+                </div>
+
+                <div className="md:col-span-5 flex flex-wrap gap-2">
+                  <label className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer">
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span>Choisir des photos</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept="image/*"
+                      onChange={handleBulkPhotoFilesSelected}
+                      className="hidden"
+                    />
+                  </label>
+                  {photoQueue.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPhotoQueue([])}
+                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Vider
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Dropzone / Preview List */}
+              {photoQueue.length === 0 ? (
+                <label
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files?.length) {
+                      void processBulkPhotoFiles(e.dataTransfer.files);
+                    }
+                  }}
+                  className="block rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:border-orange-400 hover:bg-orange-50/40 transition-colors p-8 text-center cursor-pointer"
+                >
+                  <ImagePlus className="w-10 h-10 text-orange-500 mx-auto mb-2.5" />
+                  <p className="text-sm font-bold text-slate-800">
+                    Cliquez ou glissez-déposez plusieurs photos d’élèves ici
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                    Nommez vos fichiers selon le <strong>matricule</strong> (ex :{' '}
+                    <span className="font-mono">EDU-2026-001.jpg</span>), le{' '}
+                    <strong>nom, prénom et date de naissance</strong> (ex :{' '}
+                    <span className="font-mono">KOUASSI_Yannick_2008-04-12.jpg</span>) ou le{' '}
+                    <strong>téléphone / identifiant</strong>.
+                  </p>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    onChange={handleBulkPhotoFilesSelected}
+                    className="hidden"
+                  />
+                </label>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-700">
+                      {photoQueue.length} image{photoQueue.length > 1 ? 's' : ''} chargée
+                      {photoQueue.length > 1 ? 's' : ''} ·{' '}
+                      <strong className="text-[#0E6B3D]">
+                        {photoQueue.filter((i) => i.studentId).length} associée
+                        {photoQueue.filter((i) => i.studentId).length > 1 ? 's' : ''}
+                      </strong>
+                    </span>
+                    {processingPhotos && (
+                      <span className="text-orange-600 font-semibold">Traitement des images...</span>
+                    )}
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto rounded-2xl border border-slate-200 divide-y divide-slate-100">
+                    {photoQueue.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={item.photoUrl}
+                            alt={item.fileName}
+                            className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-mono font-semibold text-slate-800 truncate">
+                              {item.fileName}
+                            </p>
+                            <p
+                              className={`text-[11px] font-semibold mt-0.5 ${
+                                item.studentId ? 'text-[#0E6B3D]' : 'text-orange-600'
+                              }`}
+                            >
+                              {item.studentId
+                                ? `Associé via : ${item.matchedBy}`
+                                : `${item.matchedBy} — choisissez manuellement`}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0 sm:w-72">
+                          <select
+                            value={item.studentId || ''}
+                            onChange={(e) => {
+                              const val = e.target.value || null;
+                              setPhotoQueue((prev) =>
+                                prev.map((q) =>
+                                  q.id === item.id
+                                    ? {
+                                        ...q,
+                                        studentId: val,
+                                        matchedBy: val ? 'Sélection manuelle' : 'Ignoré',
+                                        manualOverride: true,
+                                      }
+                                    : q,
+                                ),
+                              );
+                            }}
+                            aria-label={`Élève associé à ${item.fileName}`}
+                            className="flex-1 min-h-[38px] px-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-900"
+                          >
+                            <option value="">-- Ne pas associer --</option>
+                            {students.map((st) => (
+                              <option key={st.id} value={st.id}>
+                                {st.matricule} · {st.prenom} {st.nom}
+                                {st.dateNaissance ? ` (${st.dateNaissance})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhotoQueue((prev) => prev.filter((q) => q.id !== item.id))
+                            }
+                            className="p-2 rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                            aria-label={`Retirer ${item.fileName}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPhotoModalOpen(false)}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    savingBulkPhotos ||
+                    processingPhotos ||
+                    photoQueue.filter((i) => i.studentId).length === 0
+                  }
+                  onClick={() => void confirmBulkPhotoUpload()}
+                  className="flex-1 min-h-[44px] rounded-xl bg-[#0E6B3D] hover:bg-emerald-900 text-white text-sm font-semibold cursor-pointer disabled:opacity-45"
+                >
+                  {savingBulkPhotos
+                    ? 'Enregistrement...'
+                    : `Enregistrer ${photoQueue.filter((i) => i.studentId).length} photo(s)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Entry Check Detail Modal */}
+      {entryDetailRow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden my-auto">
+            <div className="px-6 py-4 bg-[#0E6B3D] text-white flex items-center justify-between">
+              <div className="flex items-center gap-3 min-w-0">
+                <StudentAvatar
+                  src={entryDetailRow.student.photoUrl}
+                  name={`${entryDetailRow.student.prenom} ${entryDetailRow.student.nom}`}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold truncate">
+                    Passages — {entryDetailRow.student.prenom} {entryDetailRow.student.nom}
+                  </h2>
+                  <p className="text-xs text-emerald-100 font-mono">
+                    {entryCheckData?.periodLabel} · {entryDetailRow.student.matricule}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEntryDetailRow(null)}
+                className="p-2 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 max-h-[65vh] overflow-y-auto">
+              {entryDetailRow.logs.length === 0 ? (
+                <p className="text-sm text-slate-500 text-center py-6">
+                  Aucune entrée enregistrée sur cette période.
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {entryDetailRow.logs.map((l) => (
+                    <li key={l.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2 font-mono font-semibold text-slate-800 tabular-nums">
+                        <Clock className="w-3.5 h-3.5 text-[#0E6B3D] shrink-0" />
+                        <span>
+                          {l.scannedAtLabel ||
+                            `${new Date(l.timestamp).toLocaleDateString('fr-FR')} à ${new Date(
+                              l.timestamp,
+                            ).toLocaleTimeString('fr-FR', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })}`}
+                        </span>
+                      </div>
+                      <span
+                        className={`font-bold ${
+                          l.status === 'present'
+                            ? 'text-[#0E6B3D]'
+                            : l.status === 'justifie'
+                              ? 'text-orange-600'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {l.status === 'present'
+                          ? 'Entré(e)'
+                          : l.status === 'justifie'
+                            ? 'Justifié(e)'
+                            : 'Absent(e)'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Presentation Hero Image Modal */}
+      {presImageModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pres-image-modal-title"
+            className="w-full max-w-xl rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden my-auto"
+          >
+            <div className="px-6 py-4 bg-[#0E6B3D] text-white flex items-center justify-between">
+              <div>
+                <h2 id="pres-image-modal-title" className="text-base font-bold">
+                  Image de la page de présentation
+                </h2>
+                <p className="text-xs text-emerald-100">
+                  Remplacez l’image principale affichée à l’accueil de l’application
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPresImageModalOpen(false)}
+                className="p-2 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {/* Live Hero Preview */}
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-slate-700">
+                  Aperçu sur la page de présentation
+                </p>
+                <div className="relative h-56 rounded-2xl overflow-hidden bg-emerald-950 border border-slate-200">
+                  <img
+                    src={resolvePresentationImageUrl(presImageDraft)}
+                    alt="Aperçu de la page de présentation"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-emerald-950/90 via-emerald-950/30 to-transparent flex flex-col justify-end p-4 text-white">
+                    <div className="flex items-center gap-2.5">
+                      <img
+                        src="/assets/aistudio/logo_cc8b6b33.jpg"
+                        alt="Logo EDUKA"
+                        className="w-9 h-9 rounded-lg object-cover bg-white p-0.5 border border-white/40"
+                      />
+                      <div>
+                        <p className="text-xs font-bold leading-tight">EDUKA Mobile</p>
+                        <p className="text-[11px] text-emerald-100">{settings.schoolName}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* File Picker / Dropzone */}
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handlePresImageFileSelected(e.dataTransfer.files?.[0]);
+                }}
+                className="block rounded-2xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 hover:bg-emerald-50 transition-colors p-5 text-center cursor-pointer"
+              >
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,.jpg,.jpeg,.png,.webp"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    void handlePresImageFileSelected(file);
+                  }}
+                  className="hidden"
+                />
+                <Upload className="w-6 h-6 text-[#0E6B3D] mx-auto mb-2" />
+                <p className="text-sm font-bold text-slate-900">
+                  {processingPresImage
+                    ? 'Préparation de l’image en cours...'
+                    : 'Cliquez ou déposez une image ici'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Depuis votre ordinateur ou téléphone (JPG, PNG, WEBP — redimensionnement automatique)
+                </p>
+              </label>
+
+              {presImageError && (
+                <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                  {presImageError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={
+                    savingPresImage ||
+                    processingPresImage ||
+                    presImageDraft === DEFAULT_PRESENTATION_IMAGE
+                  }
+                  onClick={() => {
+                    setPresImageDraft(DEFAULT_PRESENTATION_IMAGE);
+                    void savePresentationImage(DEFAULT_PRESENTATION_IMAGE);
+                  }}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 disabled:opacity-45 cursor-pointer"
+                >
+                  Image par défaut
+                </button>
+
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setPresImageModalOpen(false)}
+                    className="min-h-[42px] px-4 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingPresImage || processingPresImage}
+                    onClick={() => void savePresentationImage(presImageDraft)}
+                    className="min-h-[42px] px-5 rounded-xl bg-[#0E6B3D] hover:bg-emerald-900 text-white text-xs font-semibold disabled:opacity-45 cursor-pointer"
+                  >
+                    {savingPresImage ? 'Enregistrement...' : 'Enregistrer et appliquer'}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

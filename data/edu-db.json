@@ -142,7 +142,20 @@
       "paidBeepId": "bip-pay-1",
       "unpaidBeepId": "bip-unpaid-1"
     },
-    "showDigitalClock": true
+    "showDigitalClock": true,
+    "clockSettings": {
+      "enabled": true,
+      "mode": "live",
+      "showSeconds": false,
+      "showDate": true,
+      "timeFormat": "24h",
+      "label": "Heure actuelle",
+      "theme": "emerald",
+      "customDate": "2026-12-04",
+      "customTime": "08:00",
+      "offsetMinutes": 0
+    },
+    "presentationImageUrl": "/src/assets/images/edu_campus_hero_1795952715727.jpg"
   },
   "students": [
     {

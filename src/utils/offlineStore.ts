@@ -2,12 +2,16 @@ import type {
   AppSettings,
   AttendanceLog,
   AttendanceStatus,
+  EntryCheckResponse,
+  EntryCheckScope,
+  EntryPresenceStatus,
   OfflinePackResponse,
   PeriodEvaluation,
   PublicBootstrapData,
   PublicStudentCard,
   ScanResponse,
   Student,
+  StudentEntryCheckRow,
   TuitionStatus,
 } from '../types';
 
@@ -50,6 +54,8 @@ export type PendingAdminOp =
   | {id: string; type: 'update'; studentId: string; payload: Record<string, unknown>}
   | {id: string; type: 'delete'; studentId: string}
   | {id: string; type: 'import'; rows: Array<Record<string, unknown>>}
+  | {id: string; type: 'bulkPhotos'; items: Array<{studentId: string; photoUrl: string}>}
+  | {id: string; type: 'presentationImage'; presentationImageUrl: string}
   | {id: string; type: 'attendance'; studentId: string; status: AttendanceStatus; date: string}
   | {id: string; type: 'purgeScans'; params: ScanPurgeParams};
 
@@ -628,6 +634,36 @@ export async function offlineImportExcelStudents(
   return {added, updated};
 }
 
+export async function offlineBulkSavePhotos(
+  items: Array<{studentId: string; photoUrl: string}>,
+): Promise<{updatedCount: number}> {
+  if (items.length === 0) return {updatedCount: 0};
+  const photoMap = new Map(items.map((item) => [item.studentId, item.photoUrl]));
+  const students = await loadOfflineStudents();
+  const nowIso = new Date().toISOString();
+  let updatedCount = 0;
+
+  const nextStudents = students.map((s) => {
+    const nextPhoto = photoMap.get(s.id);
+    if (!nextPhoto) return s;
+    updatedCount++;
+    return {
+      ...s,
+      photoUrl: nextPhoto,
+      updatedAt: nowIso,
+    };
+  });
+
+  await saveOfflineStudents(nextStudents);
+
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  ops.push({id: `op-${Date.now()}`, type: 'bulkPhotos', items});
+  await idbSet(KEY_PENDING_ADMIN_OPS, ops);
+  await refreshPendingCount();
+
+  return {updatedCount};
+}
+
 export async function offlineBuildAttendanceForDate(dateStr: string): Promise<{
   snapshot: Array<{student: Student; status: AttendanceStatus; latestLog: AttendanceLog | null}>;
   logs: AttendanceLog[];
@@ -655,6 +691,119 @@ export async function offlineBuildAttendanceForDate(dateStr: string): Promise<{
   });
 
   return {snapshot, logs: dayLogs};
+}
+
+export async function offlineCheckEntryStatus(params: {
+  scope: EntryCheckScope;
+  date: string;
+  hour: number;
+  month: string;
+  startIso?: string;
+  endIso?: string;
+  query?: string;
+}): Promise<EntryCheckResponse> {
+  const [students, allLogsRaw] = await Promise.all([
+    loadOfflineStudents(),
+    idbGet<AttendanceLog[]>(KEY_LOGS),
+  ]);
+  const allLogs = allLogsRaw || [];
+
+  const hourNum = Math.min(23, Math.max(0, Math.floor(params.hour || 0)));
+  const hourPadded = String(hourNum).padStart(2, '0');
+  const startMs = params.startIso ? Date.parse(params.startIso) : Number.NaN;
+  const endMs = params.endIso ? Date.parse(params.endIso) : Number.NaN;
+  const hasValidRange = !Number.isNaN(startMs) && !Number.isNaN(endMs);
+
+  let periodLabel = params.date;
+  let periodLogs: AttendanceLog[] = [];
+
+  if (params.scope === 'hour') {
+    periodLabel = `${params.date} · ${hourPadded}h00 – ${hourPadded}h59`;
+    periodLogs = allLogs.filter((l) => {
+      if (hasValidRange) {
+        const t = Date.parse(l.timestamp);
+        return !Number.isNaN(t) && t >= startMs && t <= endMs;
+      }
+      const dt = new Date(l.timestamp);
+      return l.date === params.date && !Number.isNaN(dt.getTime()) && dt.getHours() === hourNum;
+    });
+  } else if (params.scope === 'month') {
+    periodLabel = `Mois ${params.month}`;
+    periodLogs = allLogs.filter((l) => l.date.startsWith(`${params.month}-`));
+  } else {
+    periodLabel = `Journée du ${params.date}`;
+    periodLogs = allLogs.filter((l) => l.date === params.date);
+  }
+
+  periodLogs.sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+
+  const logsByStudent = new Map<string, AttendanceLog[]>();
+  for (const log of periodLogs) {
+    const list = logsByStudent.get(log.studentId);
+    if (list) list.push(log);
+    else logsByStudent.set(log.studentId, [log]);
+  }
+
+  const queryNorm = (params.query || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  const queryTokens = queryNorm.split(/\s+/).filter(Boolean);
+
+  const filteredStudents = students.filter((s) => {
+    if (queryTokens.length === 0) return true;
+    const haystack = `${s.nom} ${s.prenom} ${s.matricule} ${s.classe}`
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    return queryTokens.every((tok) => haystack.includes(tok));
+  });
+
+  let entered = 0;
+  let justified = 0;
+  let notEntered = 0;
+
+  const rows: StudentEntryCheckRow[] = filteredStudents.map((student) => {
+    const studentLogs = logsByStudent.get(student.id) || [];
+    const presentLogs = studentLogs.filter((l) => l.status === 'present');
+    const justifiedLogs = studentLogs.filter((l) => l.status === 'justifie');
+
+    let entryStatus: EntryPresenceStatus = 'not_entered';
+    if (presentLogs.length > 0) {
+      entryStatus = 'entered';
+      entered++;
+    } else if (justifiedLogs.length > 0) {
+      entryStatus = 'justified';
+      justified++;
+    } else {
+      notEntered++;
+    }
+
+    const distinctDays = new Set(presentLogs.map((l) => l.date)).size;
+    const latestLog = presentLogs[0] || justifiedLogs[0] || studentLogs[0] || null;
+
+    return {
+      student,
+      entryStatus,
+      entryCount: presentLogs.length,
+      distinctDays,
+      latestLog,
+      logs: studentLogs,
+    };
+  });
+
+  return {
+    scope: params.scope,
+    periodLabel,
+    summary: {
+      total: rows.length,
+      entered,
+      justified,
+      notEntered,
+    },
+    rows,
+  };
 }
 
 export async function offlineMarkAttendance(
@@ -764,6 +913,33 @@ export async function offlinePurgeScans(params: ScanPurgeParams): Promise<{delet
   return {deletedCount};
 }
 
+export async function offlineSavePresentationImage(
+  presentationImageUrl: string,
+): Promise<AppSettings | null> {
+  const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
+  let nextSettings: AppSettings | null = null;
+  if (boot) {
+    nextSettings = {
+      ...boot.settings,
+      presentationImageUrl,
+    };
+    await idbSet(KEY_BOOTSTRAP, {
+      ...boot,
+      settings: nextSettings,
+    });
+  }
+  const ops = (await idbGet<PendingAdminOp[]>(KEY_PENDING_ADMIN_OPS)) || [];
+  const filtered: PendingAdminOp[] = ops.filter((o) => o.type !== 'presentationImage');
+  filtered.push({
+    id: `op-${Date.now()}`,
+    type: 'presentationImage',
+    presentationImageUrl,
+  });
+  await idbSet(KEY_PENDING_ADMIN_OPS, filtered);
+  await refreshPendingCount();
+  return nextSettings;
+}
+
 export async function offlineSaveDevSettings(settings: AppSettings): Promise<void> {
   const boot = await idbGet<PublicBootstrapData>(KEY_BOOTSTRAP);
   if (boot) {
@@ -870,6 +1046,28 @@ export async function flushOfflineQueues(tokens?: {
                   Authorization: `Bearer ${adminToken}`,
                 },
                 body: JSON.stringify({rows: op.rows}),
+              });
+            } else if (op.type === 'bulkPhotos') {
+              const resolvedItems = op.items.map((it) => ({
+                studentId: idAliases.get(it.studentId) || it.studentId,
+                photoUrl: it.photoUrl,
+              }));
+              res = await fetch('/api/admin/students/photos', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({items: resolvedItems}),
+              });
+            } else if (op.type === 'presentationImage') {
+              res = await fetch('/api/admin/presentation-image', {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({presentationImageUrl: op.presentationImageUrl}),
               });
             } else if (op.type === 'purgeScans') {
               res = await fetch('/api/admin/scans/purge', {

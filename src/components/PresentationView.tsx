@@ -1,10 +1,9 @@
-import React, {useEffect, useState} from 'react';
+import React from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   CalendarRange,
   CheckCircle2,
-  Clock,
   Code2,
   QrCode,
   ScanFace,
@@ -13,7 +12,26 @@ import {
   Volume2,
 } from 'lucide-react';
 import type {PublicBootstrapData} from '../types';
+import {PresentationClock} from './PresentationClock';
 import {PWAInstallButton} from './PWAInstallButton';
+
+export const DEFAULT_PRESENTATION_IMAGE = '/src/assets/images/edu_campus_hero_1795952715727.jpg';
+
+export function resolvePresentationImageUrl(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return DEFAULT_PRESENTATION_IMAGE;
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_PRESENTATION_IMAGE;
+  if (
+    (trimmed.startsWith('/src/assets/images/') || trimmed.startsWith('/assets/aistudio/')) &&
+    !trimmed.includes('..')
+  ) {
+    return trimmed;
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_PRESENTATION_IMAGE;
+}
 
 interface PresentationViewProps {
   data: PublicBootstrapData;
@@ -29,27 +47,6 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
   onRequestDev,
 }) => {
   const {settings, period, stats} = data;
-  const showClock = settings.showDigitalClock !== false;
-  const [now, setNow] = useState<Date>(() => new Date());
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(new Date());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  const rawDate = now.toLocaleDateString('fr-FR', {
-    weekday: 'long',
-    day: '2-digit',
-    month: 'long',
-    year: 'numeric',
-  });
-  const formattedDate = rawDate.charAt(0).toUpperCase() + rawDate.slice(1);
-  const formattedTime = now.toLocaleTimeString('fr-FR', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
 
   return (
     <div className="space-y-8 pb-8">
@@ -91,28 +88,7 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
                 </span>
               </div>
 
-              {showClock && (
-                <div
-                  aria-label="Horloge numérique actuelle"
-                  className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-white border border-emerald-200 flex items-center justify-center text-orange-600 shrink-0">
-                      <Clock className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <p className="text-xs font-medium text-slate-500">Date du jour</p>
-                      <p className="text-sm font-bold text-slate-900">{formattedDate}</p>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-[11px] font-medium text-slate-500">Heure actuelle</p>
-                    <p className="text-2xl sm:text-3xl font-mono font-bold text-[#0E6B3D] tabular-nums leading-none mt-0.5">
-                      {formattedTime}
-                    </p>
-                  </div>
-                </div>
-              )}
+              <PresentationClock settings={settings} />
 
               <div className="space-y-3">
                 <h1 className="text-3xl sm:text-4xl lg:text-[46px] font-display font-extrabold text-[#0E6B3D] tracking-tight leading-[1.08] [text-wrap:balance]">
@@ -179,9 +155,14 @@ export const PresentationView: React.FC<PresentationViewProps> = ({
           {/* Right Media Column */}
           <div className="lg:col-span-5 relative min-h-[260px] lg:min-h-full bg-emerald-900 overflow-hidden">
             <img
-              src="/src/assets/images/edu_campus_hero_1795952715727.jpg"
+              src={resolvePresentationImageUrl(settings.presentationImageUrl)}
               alt={`Campus de ${settings.schoolName}`}
               referrerPolicy="no-referrer"
+              onError={(e) => {
+                if (e.currentTarget.getAttribute('src') !== DEFAULT_PRESENTATION_IMAGE) {
+                  e.currentTarget.src = DEFAULT_PRESENTATION_IMAGE;
+                }
+              }}
               className="w-full h-full object-cover"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-emerald-950/90 via-emerald-950/35 to-transparent flex flex-col justify-end p-6 text-white">

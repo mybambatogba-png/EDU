@@ -54,6 +54,19 @@ export interface UsagePeriodSettings {
   allowPartialTuitionBeepPositive: boolean;
 }
 
+export interface ClockSettings {
+  enabled: boolean;
+  mode: 'live' | 'offset' | 'fixed';
+  showSeconds: boolean;
+  showDate: boolean;
+  timeFormat: '24h' | '12h';
+  label: string;
+  theme: 'emerald' | 'orange' | 'slate';
+  customDate: string; // YYYY-MM-DD
+  customTime: string; // HH:MM
+  offsetMinutes: number;
+}
+
 export interface AppSettings {
   schoolName: string;
   schoolSubtitle: string;
@@ -63,6 +76,8 @@ export interface AppSettings {
   academicYear: string;
   currency: string;
   showDigitalClock: boolean;
+  clockSettings?: ClockSettings;
+  presentationImageUrl?: string;
   usagePeriod: UsagePeriodSettings;
   sound: SoundSettings;
 }
@@ -173,4 +188,29 @@ export interface OfflinePackResponse {
   recentLogs: AttendanceLog[];
   todayDate: string;
 }
+
+export type EntryCheckScope = 'hour' | 'day' | 'month';
+export type EntryPresenceStatus = 'entered' | 'justified' | 'not_entered';
+
+export interface StudentEntryCheckRow {
+  student: Student;
+  entryStatus: EntryPresenceStatus;
+  entryCount: number;
+  distinctDays: number;
+  latestLog: AttendanceLog | null;
+  logs: AttendanceLog[];
+}
+
+export interface EntryCheckResponse {
+  scope: EntryCheckScope;
+  periodLabel: string;
+  summary: {
+    total: number;
+    entered: number;
+    justified: number;
+    notEntered: number;
+  };
+  rows: StudentEntryCheckRow[];
+}
+
 

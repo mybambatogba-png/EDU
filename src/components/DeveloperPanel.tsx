@@ -3,6 +3,7 @@ import {
   Building2,
   CalendarClock,
   CheckCircle2,
+  Clock,
   Download,
   KeyRound,
   LogOut,
@@ -15,7 +16,13 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type {AppSettings, AuthStatusResponse, BeepDefinition, BeepWaveform} from '../types';
+import type {
+  AppSettings,
+  AuthStatusResponse,
+  BeepDefinition,
+  BeepWaveform,
+  ClockSettings,
+} from '../types';
 import {
   downloadBeepToDevice,
   playBeepDefinition,
@@ -25,6 +32,7 @@ import {
   WAVEFORM_LABELS,
 } from '../utils/audioEngine';
 import {offlineSaveDevSettings, saveAdminOfflineVerifier} from '../utils/offlineStore';
+import {PresentationClock, resolveClockSettings} from './PresentationClock';
 
 const MAX_BEEPS = 10;
 
@@ -43,7 +51,15 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
   onSettingsUpdated,
   onLogout,
 }) => {
-  const [form, setForm] = useState<AppSettings>(() => structuredClone(initialSettings));
+  const [form, setForm] = useState<AppSettings>(() => {
+    const cloned = structuredClone(initialSettings);
+    const resolvedClock = resolveClockSettings(cloned);
+    return {
+      ...cloned,
+      showDigitalClock: resolvedClock.enabled,
+      clockSettings: resolvedClock,
+    };
+  });
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
 
@@ -60,6 +76,21 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
   const [passMsg, setPassMsg] = useState('');
 
   const beeps = form.sound.beeps || [];
+  const clock = resolveClockSettings(form);
+
+  const updateClockSettings = (patch: Partial<ClockSettings>) => {
+    setForm((prev) => {
+      const nextClock: ClockSettings = {
+        ...resolveClockSettings(prev),
+        ...patch,
+      };
+      return {
+        ...prev,
+        showDigitalClock: nextClock.enabled,
+        clockSettings: nextClock,
+      };
+    });
+  };
 
   const persistSettings = async (nextSettings: AppSettings, successText: string): Promise<boolean> => {
     setSaving(true);
@@ -94,8 +125,14 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
         setBeepError(msg);
         return false;
       }
-      setForm(data.settings);
-      onSettingsUpdated(data.settings);
+      const normalizedClock = resolveClockSettings(data.settings);
+      const normalizedSettings: AppSettings = {
+        ...data.settings,
+        showDigitalClock: normalizedClock.enabled,
+        clockSettings: normalizedClock,
+      };
+      setForm(normalizedSettings);
+      onSettingsUpdated(normalizedSettings);
       setFeedback({type: 'ok', text: successText});
       return true;
     } catch {
@@ -406,19 +443,222 @@ export const DeveloperPanel: React.FC<DeveloperPanelProps> = ({
               </div>
             </div>
 
-            <div className="md:col-span-2 pt-2 border-t border-slate-100">
+          </div>
+        </section>
+
+        {/* 1 bis. Presentation Page Clock Settings */}
+        <section className="rounded-3xl border border-slate-200 bg-white p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2.5">
+              <Clock className="w-5 h-5 text-orange-600" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Horloge de la page de présentation
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Personnalisez l’affichage, le fuseau/décalage, la date fixe, les secondes et le libellé de l’horloge.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() =>
+                void persistSettings(
+                  form,
+                  'Configuration de l’horloge enregistrée et appliquée sur la page de présentation.',
+                )
+              }
+              className="min-h-[38px] px-4 py-2 rounded-xl bg-[#0E6B3D] hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Enregistrer l’horloge</span>
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-slate-600">Aperçu en direct sur la page de présentation</p>
+            {clock.enabled ? (
+              <PresentationClock settings={form} />
+            ) : (
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-500">
+                Horloge masquée sur la page de présentation. Activez l’option ci-dessous pour la réafficher.
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-5 pt-1">
               <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={form.showDigitalClock !== false}
-                  onChange={(e) => setForm((p) => ({...p, showDigitalClock: e.target.checked}))}
+                  checked={clock.enabled}
+                  onChange={(e) => updateClockSettings({enabled: e.target.checked})}
                   className="w-4 h-4 accent-[#0E6B3D]"
                 />
-                <span>
-                  Afficher l’horloge numérique (date actuelle, heures et minutes) sur la page de présentation
-                </span>
+                <span>Afficher l’horloge sur la page de présentation</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={clock.showDate}
+                  onChange={(e) => updateClockSettings({showDate: e.target.checked})}
+                  className="w-4 h-4 accent-[#0E6B3D]"
+                />
+                <span>Afficher la date complète</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={clock.showSeconds}
+                  onChange={(e) => updateClockSettings({showSeconds: e.target.checked})}
+                  className="w-4 h-4 accent-[#0E6B3D]"
+                />
+                <span>Afficher les secondes</span>
               </label>
             </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Mode de l’horloge</label>
+              <select
+                value={clock.mode}
+                onChange={(e) =>
+                  updateClockSettings({mode: e.target.value as ClockSettings['mode']})
+                }
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+              >
+                <option value="live">Automatique (heure de l’appareil)</option>
+                <option value="offset">Ajustée par décalage (+/- minutes)</option>
+                <option value="fixed">Date et heure fixes personnalisées</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Format horaire</label>
+              <select
+                value={clock.timeFormat}
+                onChange={(e) =>
+                  updateClockSettings({timeFormat: e.target.value as ClockSettings['timeFormat']})
+                }
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+              >
+                <option value="24h">Format 24 heures (ex: 14:30)</option>
+                <option value="12h">Format 12 heures (AM/PM)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Couleur visuelle</label>
+              <select
+                value={clock.theme}
+                onChange={(e) =>
+                  updateClockSettings({theme: e.target.value as ClockSettings['theme']})
+                }
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+              >
+                <option value="emerald">Vert EDUKA</option>
+                <option value="orange">Orange Alerte</option>
+                <option value="slate">Gris Neutre</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Libellé affiché au-dessus de l’heure
+              </label>
+              <input
+                type="text"
+                maxLength={48}
+                placeholder="Ex: Heure actuelle, Ouverture portail..."
+                value={clock.label}
+                onChange={(e) => updateClockSettings({label: e.target.value})}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+
+            {clock.mode === 'offset' && (
+              <div className="sm:col-span-2 lg:col-span-3 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">
+                      Décalage manuel par rapport à l’heure de l’appareil
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Actuel : {clock.offsetMinutes > 0 ? `+${clock.offsetMinutes}` : clock.offsetMinutes}{' '}
+                      minute(s)
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[-60, -15, -1, 0, 1, 15, 60].map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() =>
+                          updateClockSettings({
+                            offsetMinutes:
+                              delta === 0
+                                ? 0
+                                : Math.max(-1440, Math.min(1440, clock.offsetMinutes + delta)),
+                          })
+                        }
+                        className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                          delta === 0
+                            ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                            : 'border-emerald-300 bg-white text-[#0E6B3D] hover:bg-emerald-100'
+                        }`}
+                      >
+                        {delta === 0 ? 'Réinitialiser (0)' : delta > 0 ? `+${delta}m` : `${delta}m`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Décalage exact en minutes (-1440 à +1440)
+                  </label>
+                  <input
+                    type="number"
+                    min={-1440}
+                    max={1440}
+                    value={clock.offsetMinutes}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      updateClockSettings({
+                        offsetMinutes: Number.isFinite(val)
+                          ? Math.max(-1440, Math.min(1440, Math.round(val)))
+                          : 0,
+                      });
+                    }}
+                    className="w-full sm:w-56 min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+            )}
+
+            {clock.mode === 'fixed' && (
+              <div className="sm:col-span-2 lg:col-span-3 rounded-2xl border border-orange-200 bg-orange-50/50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Date fixe</label>
+                  <input
+                    type="date"
+                    value={clock.customDate}
+                    onChange={(e) => updateClockSettings({customDate: e.target.value})}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Heure fixe</label>
+                  <input
+                    type="time"
+                    value={clock.customTime}
+                    onChange={(e) => updateClockSettings({customTime: e.target.value})}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm"
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </section>
 

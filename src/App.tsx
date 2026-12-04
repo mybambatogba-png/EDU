@@ -382,6 +382,7 @@ export default function App() {
                 token={adminToken}
                 settings={bootstrap.settings}
                 onDataChanged={() => void loadBootstrap()}
+                onSettingsUpdated={handleSettingsUpdated}
                 onLogout={() => {
                   setAdminToken(null);
                   openPresentation();
